@@ -41,7 +41,7 @@ msg_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 msg_err()  { echo -e "${RED}[ERR ]${NC} $*"; }
 msg_step() { echo -e "\n${BOLD}${BLUE}==>${NC} ${BOLD}$*${NC}"; }
 
-NW_VERSION="v2.7.5"
+NW_VERSION="v2.7.6"
 NW_UPDATED="2026-12-03"
 XRAY_CLASSIC_VER="v26.7.28"
 DEFAULT_SAFE_USER="safeuser"
