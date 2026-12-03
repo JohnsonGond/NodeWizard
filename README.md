@@ -35,11 +35,14 @@ Interactive terminal menu options:
 - **[2] Inspect Status**: View current configuration, open ports, and service status.
 - **[3] Security Only**: Configure maintenance user, SSH keys, port hardening, and firewall.
 - **[4] Proxy Only**: Configure proxy backend and outbound routing.
-- **[5] View Client Configs**: Export connection links and configurations.
+- **[5] View Client Configs**: Export connection links, Clash Meta YAML, and terminal QR codes.
 - **[6] IPv6 Management**: Dual-stack routing governance and outbound policy toggle.
-- **[7] Upgrade & Maintenance**: Upgrade core binaries, geo databases, migrate configs, or update script.
+- **[7] Upgrade & Maintenance**: Dual-track Xray core switch, geo databases, config migration, access log privacy toggle, and script update.
+- **[8] Diagnostics & Logs**: Live node health check (outbound IPv4/IPv6, Reality target TLS 1.3/RTT probe, Fail2ban & Xray logs).
 
-Once executed, global shortcuts `nw` and `nodewiz` are installed automatically (`nw`, `nw status`, `nw link`, `nw upgrade`, `nw update`).
+Once executed, global shortcuts `nw` and `nodewiz` are installed automatically (`nw`, `nw status`, `nw link [--qr]`, `nw test`, `nw log`, `nw upgrade`, `nw update`).
+
+See [ROADMAP.md](./ROADMAP.md) for upcoming releases (Xray-native Hysteria2, VLESS-XHTTP, ACME/self-signed cert management, and future multi-core options).
 
 ## Requirements
 
