@@ -1,6 +1,6 @@
 # 🧙‍♂️ NodeWizard
 
-A lightweight Linux VPS initialization and deployment tool.
+A lightweight, hardened Linux VPS initialization and proxy node provisioning tool.
 
 ```text
   _   _           _     __        ___                  _ 
@@ -27,6 +27,16 @@ chmod +x nodewizard.sh
 ./nodewizard.sh
 ```
 
+## Upgrading Existing Nodes (Zero-Disruption)
+
+For VPSes already provisioned with an earlier version of NodeWizard, upgrade cleanly without touching SSH ports/keys or rotating client UUID/Reality credentials:
+
+```bash
+nw update && nw upgrade
+```
+
+This automatically updates the script (with GitHub SHA256 verification), applies base-layer security hot-patches (Fail2ban `banaction=ufw`, `unattended-upgrades`, kernel sysctl hardening, backup permissions), and losslessly migrates your Xray configuration. Run `nw domain` once on older nodes to persist your bound domains and node alias.
+
 ## Overview
 
 Interactive terminal menu options:
@@ -37,12 +47,22 @@ Interactive terminal menu options:
 - **[4] Proxy Only**: Configure proxy backend and outbound routing.
 - **[5] View Client Configs**: Export connection links, Clash Meta YAML, and terminal QR codes.
 - **[6] IPv6 Management**: Dual-stack routing governance and outbound policy toggle.
-- **[7] Upgrade & Maintenance**: Dual-track Xray core switch, geo databases, config migration, access log privacy toggle, and script update.
-- **[8] Diagnostics & Logs**: Live node health check (outbound IPv4/IPv6, Reality target TLS 1.3/RTT probe, Fail2ban & Xray logs).
+- **[7] Upgrade & Maintenance**: Dual-track Xray core switch, old-VPS base hot-patches, domain/alias profile, access log privacy toggle, and SHA256-verified script update.
+- **[8] Diagnostics & Logs**: Live node health check (outbound IPv4/IPv6, Reality target TLS 1.3/RTT probe, real WARP tunnel check, Xray logs, and Fail2ban ban/unban).
 
-Once executed, global shortcuts `nw` and `nodewiz` are installed automatically (`nw`, `nw status`, `nw link [--qr]`, `nw test`, `nw log`, `nw upgrade`, `nw update`).
+Global shortcuts `nw` and `nodewiz` are installed automatically:
+`nw`, `nw status`, `nw link [--qr]`, `nw domain`, `nw patch`, `nw test`, `nw log`, `nw ban [list|unban IP]`, `nw upgrade [classic|latest]`, `nw update`.
 
-See [ROADMAP.md](./ROADMAP.md) for upcoming releases (Xray-native Hysteria2, VLESS-XHTTP, ACME/self-signed cert management, and future multi-core options).
+See [ROADMAP.md](./ROADMAP.md) for full progress tracking and upcoming releases (v2.7.0 Scheme A: ACME/self-signed cert management, Xray-native Hysteria2, and VLESS-XHTTP).
+
+## Development (Modular Source)
+
+Source modules live under [`src/`](./src/) and are bundled into the single-file [`nodewizard.sh`](./nodewizard.sh) for one-line deployment:
+
+```bash
+./scripts/build.sh          # Rebuild nodewizard.sh and nodewizard.sh.sha256
+./tests/test_nodewizard.sh  # Verify build consistency, syntax, and unit tests
+```
 
 ## Requirements
 

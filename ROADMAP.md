@@ -1,58 +1,78 @@
-# 🗺️ NodeWizard Roadmap
+# 🗺️ NodeWizard Roadmap & Engineering Tracker
 
-本文档记录 NodeWizard 的分阶段演进规划，坚持**极简、低维护复杂度、高可靠、单核心优先**的原则。
-
----
-
-## ✅ v2.6.0 — 安全基座加固、Bug 清零与运维体验升级（当前）
-
-- **路由与安全修复**
-  - 修复 IPv6 策略 3（`::/0 -> warp`）下内网 `geoip:private`、`bittorrent` 与 `geolocation` 黑洞被绕过的规则顺序漏洞
-  - 供应链更新源改为 GitHub 官方源优先，短链仅作备用降级
-  - 临时私钥与 WARP 凭据统一落盘于 `0700` 随机临时目录并绑定 `trap EXIT/INT/TERM` 自动粉碎清理；`config.json` 备份强制 `0640` 权限并仅保留最近 5 份
-  - 收紧 Xray systemd 沙箱至最小权限（仅 `CAP_NET_BIND_SERVICE` + `ProtectSystem=strict` / `ProtectHome=true` / `PrivateTmp=true` / `Restart=on-failure`）
-  - 移除 Reality `shortIds` 空串与过宽的 `gstatic.com` / `googleusercontent.com` WARP 规则
-- **SSH / 系统基座修复**
-  - 引入 `ssh-keygen -lf` 公钥强校验、非破坏性合并 `/root/.ssh/authorized_keys`、`visudo -cf` 原子校验
-  - 采用 `/etc/ssh/sshd_config.d/00-nodewizard.conf` 高优先级配置 + `sshd -T` 精确巡检
-  - 补齐 `python3-systemd` 与 `banaction = ufw` 联动，激活 `unattended-upgrades`，适配 Btrfs / 容器 Swap 与非 `systemd-resolved` 系统
-  - 修复菜单 `[4]` 单独部署代理时漏放行 UFW 端口与端口硬编码 443 的问题
-- **体验与诊断增强**
-  - 新增状态持久化 `/usr/local/etc/nodewizard/state.json`（永久记忆绑定域名、监听端口、Access Log 开关）
-  - 新增 Reality 伪装源站实测探测（TLS 1.3 / ALPN `h2` / TCP RTT）
-  - 新增 `nw test`（节点体检）、`nw log`（日志与 Fail2ban 状态）、`nw link --qr`（终端二维码）与 Access Log 隐私无日志切换
+本文档是 NodeWizard 的长期演进与开发进度总账（Single Source of Truth），完整记录已确认的架构决策、已落地的安全/功能改动以及后续分阶段计划，确保跨会话协作不丢失任何上下文与细节。
 
 ---
 
-## 🎯 v2.7.0 — 方案 A：纯 Xray 单核多协议扩展（下一阶段）
+## 🧭 已确认的核心架构决策
 
-保持 **Xray 单核心、单进程、统一路由与 IPv6/WARP 分流矩阵**，不引入额外代理二进制与运维复杂度：
-
-1. **轻量 TLS 证书管理模块**
-   - 支持「免域名快速自签证书」与「域名 ACME 自动签发/续期（HTTP-01 / DNS-01）」双模式
-   - 统一存放与权限管理（`root:xray 0640`），自动续期后平滑重载 Xray
-2. **Xray 原生 Hysteria2 入站（`443/udp`）**
-   - 利用 Xray-core v26.3.27+ 原生 Hysteria2 入站与传输层能力，与 VLESS-Reality（`443/tcp`）复用 443 端口
-   - 支持可选 Salamander 混淆（`finalmask`）、内核 UDP 缓冲区调优（`rmem_max` / `wmem_max`）以及可选 `nftables` UDP 端口跳跃（Port Hopping）
-   - 自动生成 Clash Meta (Mihomo) YAML 与 `hysteria2://` 分享链接 / 二维码
-3. **VLESS + XHTTP（SplitHTTP）入站**
-   - 支持 Reality 模式或绑定域名过 Cloudflare CDN，作为直连 IP 突发封锁时的保底急救通道
-4. **节点管理增强**
-   - 多设备 / 多用户 UUID 增删与单设备吊销（`nw user`）
-   - WARP 隧道连通性实测与多 Endpoint 备选切换
+1. **模块化开发 + 单文件打包发布**：源码按职责拆分为 [`src/`](./src/) 下的独立模块，通过 [`scripts/build.sh`](./scripts/build.sh) 自动拼接生成根目录 [`nodewizard.sh`](./nodewizard.sh) 与校验文件 [`nodewizard.sh.sha256`](./nodewizard.sh.sha256)，兼顾开发可维护性与用户端 `curl | bash` 一键运行的零依赖体验；由 GitHub Actions CI 强制校验一致性与单元测试。
+2. **多协议路线选定「方案 A（纯 Xray 单核扩展）」**：优先保持 Xray 单进程、单配置、统一路由/WARP/IPv6 治理矩阵，不增加第二代理核心的维护复杂度；AnyTLS 因 Xray-core 官方明确不计划支持（`XTLS/Xray-core#5089`），暂不纳入主线，相关多核方案存档于「Future / Optional」。
+3. **老 VPS 平滑升级策略**：所有基座层加固更新均通过幂等、零 SSH 断连风险的 `apply_base_patches`（`nw patch` 并集成进 `nw upgrade`）自动同步至已部署的老节点，绝不改动既有 SSH 端口/账户/密钥，也不破坏已有 UUID/Reality 凭据。
+4. **证书管理三模式策略（用于 v2.7 Hysteria2 / XHTTP）**：仅在启用依赖标准 TLS 的协议时按需触发（纯 VLESS-Reality 无需证书/域名），提供：
+   - ACME 真证书（HTTP-01 临时 80 端口验证，首次提供域名，后续每 60 天自动续签重载）
+   - ACME 真证书（DNS-01 Cloudflare API Token，无需开 80 端口，支持小黄云 CDN 与泛域名）
+   - 免域名自签证书（ECDSA 10 年，零配置快速跑通 Hysteria2 自用）
 
 ---
 
-## 🧪 Future / Optional — 备选演进方案（按需评估）
+## ✅ v2.6.0 — 安全基座加固、Bug 清零与运维诊断（已合并 PR #1）
 
-以下方案涉及引入第二代理核心或双核心架构，当前为控制故障面与维护成本暂不实施，作为未来可选方向存档：
+- [x] **修复策略 3（IPv6 走 WARP）路由绕过漏洞**：将 `geolocation`、`geoip:private`、`bittorrent` 黑洞严格置于 `::/0` 之前
+- [x] **供应链更新源优先级修正**：GitHub 官方源优先，短链 `nw.531555.xyz` 降级为备用
+- [x] **临时文件与凭据权限加固**：`0700` 随机临时目录 + `trap EXIT/INT/TERM` 自动粉碎清理；`config.json.bak_*` 强制 `0640` 并仅保留最近 5 份
+- [x] **Xray 最小权限 systemd 沙箱**：移除冗余 `CAP_NET_ADMIN`/`CAP_NET_RAW`，仅保留 `CAP_NET_BIND_SERVICE` + `ProtectSystem=strict` / `ProtectHome=true` / `PrivateTmp=true` / `Restart=on-failure`
+- [x] **SSH 加固与防锁死**：`ssh-keygen -lf` 公钥强校验、复用已有用户支持保持现有公钥、非破坏性合并 `/root/.ssh/authorized_keys`、用户名校验 + `visudo -cf`、高优先级 `/etc/ssh/sshd_config.d/00-nodewizard.conf`、`sshd -T` 精准巡检
+- [x] **系统基座修复**：补齐 `python3-systemd` 与 Fail2ban `banaction = ufw` 联动并校验激活状态；写入 `20auto-upgrades` 启用 `unattended-upgrades`；适配 Btrfs/容器 Swap 与非 `systemd-resolved` DNS；修复 `/etc/hosts` 补全与菜单 `[4]` 漏放行 UFW 端口
+- [x] **代理细节优化**：支持保留/检测非 443 端口、移除空 `shortId`、收敛 WARP 域名（剔除过宽的 `gstatic.com`/`googleusercontent.com`）、模糊解析 `xray wg`、IPv4 校验 + HTTPS 地理源、RFC 3986 `url_encode`
+- [x] **持久化与新诊断能力**：`/usr/local/etc/nodewizard/state.json`（`0600`）持久化绑定域名/端口/日志开关；Reality 伪装源站实测探测（TLS 1.3 / ALPN `h2` / RTT）；新增 `nw test`、`nw log`、`nw link --qr` 与 Access Log `none` 隐私开关
 
-- **备选方案 B：Xray 主核 + 按需旁路副核（本地回环共享分流）**
-  - 如未来确有强需求部署 **AnyTLS**（Xray-core 官方已明确不计划支持）或官方原版 **Hysteria2**，可按需挂载轻量副核（如 `sing-box` / `anytls-go` / 官方 `hysteria`）
-  - 副核出站统一回环转发至 Xray `127.0.0.1` 内部入站，从而继续 100% 复用唯一的 Xray 路由、Geolocation 黑洞、WARP 隧道与 IPv6 四档治理策略
-- **备选方案 C：Xray / sing-box 双主核可选引擎**
-  - 在将单文件脚本模块化拆分后，提供部署时选择 `Xray` 或 `sing-box` 作为主核的能力（一套配置覆盖 VLESS-Reality + Hysteria2 + AnyTLS + TUIC v5，采用 `.srs` rule-set 路由体系）
-- **其他可选运维能力**
-  - `systemd timer` 定时更新 GeoIP / GeoSite 规则库并平滑重载
-  - 可选 Telegram Bot / Webhook 告警（SSH 登录、Fail2ban 封禁、证书到期）
-  - 环境变量驱动的非交互批量部署模式
+---
+
+## ✅ v2.6.5 — 模块化重构、老机平滑热升级与深化优化（当前）
+
+- [x] **源码模块化与自动化构建/CI**：拆分 `src/00-header.sh` ~ `src/99-main.sh` + `scripts/build.sh` 自动打包 `nodewizard.sh` & `nodewizard.sh.sha256` + `tests/test_nodewizard.sh` + GitHub Actions CI
+- [x] **老 VPS 零断连基座热补丁 (`nw patch` & 集成进 `nw upgrade`)**：不改 SSH 端口/用户/公钥，自动为老机器补齐 `20auto-upgrades`、Fail2ban `banaction=ufw`、内核防泛洪/MPTCP sysctl、历史 `.bak_*` 权限收敛（`0640` + 保留 5 份）、同端口 `00-nodewizard.conf` 兜底与 `state.json` 回填
+- [x] **节点域名与个性化档案管理 (`nw domain`)**：支持老机补录/修改直连域名、中继域名、节点展示别名 (`node_alias`) 与 Clash `dialer-proxy` 预设中继名 (`dialer_proxy_name`)
+- [x] **WARP 真实连通性实测 + 多 Endpoint 自动优选**：通过临时本地 Xray SOCKS5 实测 `cloudflare.com/cdn-cgi/trace` 验证 `warp=on` 与真实出口 IP，遇机房 UDP 2408 阻断自动轮询多组备选 Endpoint 并持久化；集成进部署与 `nw test`
+- [x] **Xray `config.json` 纯 `jq` 结构化构造 (`build_xray_config_json`)**：淘汰脆弱 heredoc 拼接，为 v2.7 动态增删多协议入站与多用户打好地基
+- [x] **供应链 SHA256 校验**：`nw update` 与快捷命令初始化自动核验 GitHub `nodewizard.sh.sha256`，哈希不匹配立即安全拦截，并展示版本变更对比
+- [x] **Fail2ban 快捷查封与一键解封 (`nw ban`)**：支持 `nw ban list`、`nw ban unban <IP>` 及交互菜单 `[8] -> [3]`
+
+---
+
+## 🎯 v2.7.0 — 方案 A：轻量证书模块 + Xray 原生多协议扩展（下一阶段）
+
+- [ ] **轻量 TLS 证书管理模块 (`src/55-cert.sh` / `nw cert`)**
+  - [ ] 模式 1：ACME 真证书 — HTTP-01（自动复用已绑直连域名作默认值，签发时临时放行 80/tcp 签完即关，`acme.sh` 自动 60 天续签并重载 Xray）
+  - [ ] 模式 2：ACME 真证书 — DNS-01（Cloudflare API Token `chmod 600` 持久化，全程无需开放 80 端口，支持小黄云 CDN 与泛域名）
+  - [ ] 模式 3：免域名自签证书（一键生成 10 年 ECDSA 自签证书，零域名门槛快速跑通 Hysteria2）
+  - [ ] 统一证书目录与权限收敛（`root:xray 0640`），复跑自动识别复用不重复签发
+- [ ] **Xray 原生 Hysteria2 入站 (`443/udp`)**
+  - [ ] 基于 Xray-core v26.3.27+ 原生 Hysteria2 Inbound，与 VLESS-Reality (`443/tcp`) 共用 443 端口，100% 共享现有路由/WARP/IPv6 策略
+  - [ ] 自动放行 UFW `443/udp` 并调优内核 UDP 缓冲区（`net.core.rmem_max` / `wmem_max`）
+  - [ ] 可选 Salamander 混淆（Xray `finalmask` 框架）
+  - [ ] 可选 `nftables` UDP 端口跳跃（Port Hopping，如 `20000-50000/udp -> 443/udp`）对抗运营商 UDP QoS
+  - [ ] 自动导出 Clash Meta (Mihomo) YAML、`hysteria2://` 链接与终端二维码
+- [ ] **VLESS + XHTTP（SplitHTTP）入站**
+  - [ ] 支持 Reality 模式与绑定域名过 Cloudflare CDN（小黄云急救通道）双模式
+  - [ ] 自动生成对应客户端配置与分享链接
+
+---
+
+## 🛠️ v2.8.0 — 运维与客户端生态增强（规划中）
+
+- [ ] **多设备 / 多用户凭证管理 (`nw user`)**：按设备/成员独立增删 UUID、单设备吊销、可选接 Xray Stats API 查看流量统计
+- [ ] **干净卸载与回滚 (`nw uninstall`)**：一键安全卸载 Xray/规则/定时任务并恢复基础防火墙配置
+- [ ] **客户端导出格式补全**：新增 **sing-box JSON 出站片段** 导出与 **标准 Base64 订阅** 输出
+- [ ] **深度体检增强 (`nw test`)**：补充外部入站端口可达性自检、PQC 轨道下源站 `X25519MLKEM768` 兼容性探测、以及主流 AI / 流媒体基本连通性快检
+- [ ] **Release Tag + 第三方脚本版本锁定**：支持 `nw update` 锁定 GitHub Release Tag，并为 `tcpfit` / `IP-Sentinel` 提供版本/哈希确认提示
+
+---
+
+## 🧪 Future / Optional — 远期与备选方案（按需评估）
+
+- [ ] **定时自动维护与告警**：`systemd timer` 每周自动更新 GeoIP/GeoSite 并平滑重载；可选 Telegram Bot / Webhook 告警（SSH 登录、Fail2ban 封禁、证书即将过期）
+- [ ] **非交互 / 无人值守批量部署**：支持环境变量与 CLI Flag 一键全自动部署多台 VPS（`NW_SSH_PORT=... nw deploy --yes`）
+- [ ] **备选多协议方案 B（副核回环接入）**：如需支持 **AnyTLS** 或官方原版 **Hysteria2**，按需挂载轻量副核（`sing-box` / `anytls-go` / 官方 `hysteria`）并将出站回环转发至 Xray `127.0.0.1` 内部入站，继续 100% 复用唯一 Xray 路由、WARP 与 IPv6 治理矩阵
+- [ ] **备选多协议方案 C（Xray / sing-box 双主核可选）**：部署时可选 `Xray` 或 `sing-box` 作为主核（采用 `.srs` rule-set 路由体系一站式覆盖 VLESS-Reality + Hysteria2 + AnyTLS + TUIC v5）
