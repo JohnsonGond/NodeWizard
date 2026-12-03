@@ -45,15 +45,16 @@ Interactive terminal menu options:
 - **[2] Inspect Status**: View current configuration, open ports, and service status.
 - **[3] Security Only**: Configure maintenance user, SSH keys, port hardening, and firewall.
 - **[4] Proxy Only**: Configure proxy backend and outbound routing.
-- **[5] View Client Configs**: Export connection links, Clash Meta YAML, and terminal QR codes.
+- **[5] View Client Configs**: Export connection links (VLESS-Reality & Hysteria2), Clash Meta YAML, and terminal QR codes.
 - **[6] IPv6 Management**: Dual-stack routing governance and outbound policy toggle.
 - **[7] Upgrade & Maintenance**: Dual-track Xray core switch, old-VPS base hot-patches, domain/alias profile, access log privacy toggle, and SHA256-verified script update.
-- **[8] Diagnostics & Logs**: Live node health check (outbound IPv4/IPv6, Reality target TLS 1.3/RTT probe, real WARP tunnel check, Xray logs, and Fail2ban ban/unban).
+- **[8] Diagnostics & Logs**: Live node health check (outbound IPv4/IPv6, TLS cert expiry, Hysteria2 UDP/port-hopping, Reality target TLS 1.3/RTT probe, real WARP tunnel check, Xray logs, and Fail2ban ban/unban).
+- **[9] Multi-Protocol & ACME Certificates**: Dual-mode ACME real CA cert management (Cloudflare API DNS-01 / HTTP-01) and Xray-native Hysteria2 (`443/udp`, optional Salamander obfuscation & `nftables` port hopping).
 
 Global shortcuts `nw` and `nodewiz` are installed automatically:
-`nw`, `nw status`, `nw link [--qr]`, `nw domain`, `nw patch`, `nw test`, `nw log`, `nw ban [list|unban IP]`, `nw upgrade [classic|latest]`, `nw update`.
+`nw`, `nw status`, `nw link [--qr]`, `nw cert`, `nw hy2`, `nw proto`, `nw domain`, `nw patch`, `nw test`, `nw log`, `nw ban [list|unban IP]`, `nw upgrade [classic|latest]`, `nw update`.
 
-See [ROADMAP.md](./ROADMAP.md) for full progress tracking and upcoming releases (v2.7.0 Scheme A: ACME/self-signed cert management, Xray-native Hysteria2, and VLESS-XHTTP).
+See [ROADMAP.md](./ROADMAP.md) for full progress tracking and upcoming releases (v2.7.5 VLESS-XHTTP Cloudflare CDN rescue channel & v2.8.0 enhancements).
 
 ## Development (Modular Source)
 

@@ -9,10 +9,10 @@
 1. **模块化开发 + 单文件打包发布**：源码按职责拆分为 [`src/`](./src/) 下的独立模块，通过 [`scripts/build.sh`](./scripts/build.sh) 自动拼接生成根目录 [`nodewizard.sh`](./nodewizard.sh) 与校验文件 [`nodewizard.sh.sha256`](./nodewizard.sh.sha256)，兼顾开发可维护性与用户端 `curl | bash` 一键运行的零依赖体验；由 GitHub Actions CI 强制校验一致性与单元测试。
 2. **多协议路线选定「方案 A（纯 Xray 单核扩展）」**：优先保持 Xray 单进程、单配置、统一路由/WARP/IPv6 治理矩阵，不增加第二代理核心的维护复杂度；AnyTLS 因 Xray-core 官方明确不计划支持（`XTLS/Xray-core#5089`），暂不纳入主线，相关多核方案存档于「Future / Optional」。
 3. **老 VPS 平滑升级策略**：所有基座层加固更新均通过幂等、零 SSH 断连风险的 `apply_base_patches`（`nw patch` 并集成进 `nw upgrade`）自动同步至已部署的老节点，绝不改动既有 SSH 端口/账户/密钥，也不破坏已有 UUID/Reality 凭据。
-4. **证书管理三模式策略（用于 v2.7 Hysteria2 / XHTTP）**：仅在启用依赖标准 TLS 的协议时按需触发（纯 VLESS-Reality 无需证书/域名），提供：
-   - ACME 真证书（HTTP-01 临时 80 端口验证，首次提供域名，后续每 60 天自动续签重载）
-   - ACME 真证书（DNS-01 Cloudflare API Token，无需开 80 端口，支持小黄云 CDN 与泛域名）
-   - 免域名自签证书（ECDSA 10 年，零配置快速跑通 Hysteria2 自用）
+4. **精简双模式 ACME 真证书策略（用于 v2.7+ Hysteria2 / XHTTP）**：仅在启用依赖标准 TLS 的协议时按需触发（纯 VLESS-Reality 无需证书/域名）；为彻底规避自签证书中间人风险并保持运维极简，**仅保留两种真 CA 证书签发模式**（全链路客户端严格 `skip-cert-verify: false`）：
+   - **模式 1（首选推荐）Cloudflare API DNS-01**：最小权限 Token（仅 `Zone:DNS:Edit`，`0600` 持久化），全程零 80 端口暴露、支持 SAN 多域名 / 泛域名一证通吃、同时兼容灰云直连与小黄云 CDN 回源、`acme.sh` 每 60 天静默自动续签并重载 Xray
+   - **模式 2（免 Token 备用）HTTP-01**：适用于灰云直连域名，仅在签发瞬间临时放行 `80/tcp` 并在签完后立即回收
+5. **UDP 缓冲区与 `tcpfit` 零冲突原则**：启用 Hysteria2 时仅在 `net.core.rmem_max`/`wmem_max < 8MB` 时写入低优先级 `/etc/sysctl.d/50-nodewizard-udp.conf` 兜底，绝不覆盖或降级 `tcpfit` 写入的高优先级 `99-` 调优参数。
 
 ---
 
@@ -29,7 +29,7 @@
 
 ---
 
-## ✅ v2.6.5 — 模块化重构、老机平滑热升级与深化优化（当前）
+## ✅ v2.6.5 — 模块化重构、老机平滑热升级与深化优化（已合并 PR #2）
 
 - [x] **源码模块化与自动化构建/CI**：拆分 `src/00-header.sh` ~ `src/99-main.sh` + `scripts/build.sh` 自动打包 `nodewizard.sh` & `nodewizard.sh.sha256` + `tests/test_nodewizard.sh` + GitHub Actions CI
 - [x] **老 VPS 零断连基座热补丁 (`nw patch` & 集成进 `nw upgrade`)**：不改 SSH 端口/用户/公钥，自动为老机器补齐 `20auto-upgrades`、Fail2ban `banaction=ufw`、内核防泛洪/MPTCP sysctl、历史 `.bak_*` 权限收敛（`0640` + 保留 5 份）、同端口 `00-nodewizard.conf` 兜底与 `state.json` 回填
@@ -41,22 +41,27 @@
 
 ---
 
-## 🎯 v2.7.0 — 方案 A：轻量证书模块 + Xray 原生多协议扩展（下一阶段）
+## ✅ v2.7.0 — 方案 A 第一期：双模式 ACME 真证书 + Xray 原生 Hysteria2（当前）
 
-- [ ] **轻量 TLS 证书管理模块 (`src/55-cert.sh` / `nw cert`)**
-  - [ ] 模式 1：ACME 真证书 — HTTP-01（自动复用已绑直连域名作默认值，签发时临时放行 80/tcp 签完即关，`acme.sh` 自动 60 天续签并重载 Xray）
-  - [ ] 模式 2：ACME 真证书 — DNS-01（Cloudflare API Token `chmod 600` 持久化，全程无需开放 80 端口，支持小黄云 CDN 与泛域名）
-  - [ ] 模式 3：免域名自签证书（一键生成 10 年 ECDSA 自签证书，零域名门槛快速跑通 Hysteria2）
-  - [ ] 统一证书目录与权限收敛（`root:xray 0640`），复跑自动识别复用不重复签发
-- [ ] **Xray 原生 Hysteria2 入站 (`443/udp`)**
-  - [ ] 基于 Xray-core v26.3.27+ 原生 Hysteria2 Inbound，与 VLESS-Reality (`443/tcp`) 共用 443 端口，100% 共享现有路由/WARP/IPv6 策略
-  - [ ] 自动放行 UFW `443/udp` 并调优内核 UDP 缓冲区（`net.core.rmem_max` / `wmem_max`）
-  - [ ] 可选 Salamander 混淆（Xray `finalmask` 框架）
-  - [ ] 可选 `nftables` UDP 端口跳跃（Port Hopping，如 `20000-50000/udp -> 443/udp`）对抗运营商 UDP QoS
-  - [ ] 自动导出 Clash Meta (Mihomo) YAML、`hysteria2://` 链接与终端二维码
-- [ ] **VLESS + XHTTP（SplitHTTP）入站**
-  - [ ] 支持 Reality 模式与绑定域名过 Cloudflare CDN（小黄云急救通道）双模式
-  - [ ] 自动生成对应客户端配置与分享链接
+- [x] **双模式 ACME 真证书管理模块 (`src/55-cert.sh` / `nw cert`)**
+  - [x] 模式 1（首选推荐）：ACME 真证书 — Cloudflare API DNS-01（Token 掩码输入并 `0600` 持久化、支持多域名 SAN / 泛域名一证通吃、零 80 端口暴露、60 天静默续签重载 Xray）
+  - [x] 模式 2（备用）：ACME 真证书 — HTTP-01（默认带出已绑直连子域名，签发时临时放行 80/tcp 签完立即回收）
+  - [x] 统一证书目录与权限隔离（`/usr/local/etc/xray/certs/` `root:xray 0640`，与 `/usr/local/etc/nodewizard/` `0700 root:root` 彻底隔离），复跑自动识别复用不重复签发
+- [x] **Xray 原生 Hysteria2 入站 (`443/udp` / `nw hy2` / 主菜单 `[9]`)**
+  - [x] 基于 Xray-core v26.3.27+ 原生 `protocol: "hysteria"` Inbound，与 VLESS-Reality (`443/tcp`) 共用 443 端口，100% 共享现有路由/WARP/IPv6 策略
+  - [x] 自动放行 UFW `443/udp` 并配置 `tcpfit` 兼容的 UDP 缓冲区最低下限（`50-nodewizard-udp.conf` `>= 8MB`）
+  - [x] 可选 Salamander UDP 流量混淆（Xray `finalmask` 框架）与可选 Brutal 带宽上限（默认自适应 BBR）
+  - [x] 可选独立表 `nftables` UDP 端口跳跃（`inet nodewizard_hy2` + `nodewizard-hy2-hop.service` 开机持久化，不干扰 UFW）
+  - [x] 自动导出严格校验证书（`skip-cert-verify: false`）的 Clash Meta (Mihomo) YAML、`hysteria2://` 链接与终端二维码，并接入 `nw status` 与 `nw test` 实时体检
+
+---
+
+## 🎯 v2.7.5 — 方案 A 第二期：VLESS + XHTTP（CDN 急救保底通道）（下一阶段）
+
+- [ ] **VLESS + XHTTP（SplitHTTP）入站 (`nw xhttp` / 挂载至主菜单 `[9]`)**
+  - [ ] 模式 1：绑定独立小黄云子域名（如 `xxx-cdn.domain.com`）过 Cloudflare CDN 回源（默认 `8443/tcp` + TLS 真证书，复用 `nw cert` SAN/泛域名证书，IP 被封时秒切保底）
+  - [ ] 模式 2：VLESS + XHTTP + Reality 直连模式（可选）
+  - [ ] 自动生成对应 Clash Meta (Mihomo) YAML、分享链接与体检项
 
 ---
 

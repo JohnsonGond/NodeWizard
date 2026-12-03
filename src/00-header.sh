@@ -41,7 +41,7 @@ msg_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 msg_err()  { echo -e "${RED}[ERR ]${NC} $*"; }
 msg_step() { echo -e "\n${BOLD}${BLUE}==>${NC} ${BOLD}$*${NC}"; }
 
-NW_VERSION="v2.6.5"
+NW_VERSION="v2.7.0"
 NW_UPDATED="2026-12-02"
 XRAY_CLASSIC_VER="v26.7.28"
 DEFAULT_SAFE_USER="safeuser"
@@ -52,6 +52,12 @@ INSTALL_PATH="/usr/local/bin/nw"
 ALIAS_PATH="/usr/local/bin/nodewiz"
 STATE_DIR="/usr/local/etc/nodewizard"
 STATE_FILE="${STATE_DIR}/state.json"
+CF_ENV_FILE="${STATE_DIR}/cf_api.env"
+CERT_DIR="/usr/local/etc/xray/certs"
+CERT_FULLCHAIN="${CERT_DIR}/fullchain.pem"
+CERT_PRIVKEY="${CERT_DIR}/privkey.pem"
+HY2_NFT_FILE="/etc/nftables.d/nodewizard-hy2.nft"
+HY2_HOP_SERVICE="/etc/systemd/system/nodewizard-hy2-hop.service"
 NW_TMP_DIR=""
 
 # Cloudflare WARP 备选 Endpoint 列表 (优先 2408，遇机房限速/阻断自动轮询)

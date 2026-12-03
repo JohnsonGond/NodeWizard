@@ -305,7 +305,7 @@ select_best_warp_endpoint() {
     return 1
 }
 
-# 纯 jq 结构化构建 Xray 生产级 config.json (告别脆弱文本拼接，为 v2.7 多协议入站扩展铺路)
+# 纯 jq 结构化构建 Xray 生产级 config.json (支持 VLESS-Reality 与可选 Xray 原生 Hysteria2 共存)
 build_xray_config_json() {
     local out_file="$1"
     local access_log_val="$2"
@@ -326,6 +326,15 @@ build_xray_config_json() {
     local warp_reserved="${17}"
     local warp_dom_strat="${18}"
     local ipv6_strategy="${19}"
+    # 可选 Hysteria2 入站参数 (v2.7.0)
+    local hy2_enabled="${20:-false}"
+    local hy2_port="${21:-443}"
+    local hy2_pass="${22:-}"
+    local hy2_obfs_pass="${23:-}"
+    local hy2_up_mbps="${24:-0}"
+    local hy2_down_mbps="${25:-0}"
+    local cert_full="${26:-$CERT_FULLCHAIN}"
+    local cert_key="${27:-$CERT_PRIVKEY}"
 
     local warp_addrs_json
     if [[ "$ipv6_strategy" == "3" && -n "$warp_v6" ]]; then
@@ -350,6 +359,83 @@ build_xray_config_json() {
     local warp_or_direct="direct"
     [[ "$has_warp" == "true" ]] && warp_or_direct="warp"
 
+    # 构造可选 Hysteria2 入站 JSON 对象 (严格对齐 Xray-core v26.3.27+ hysteria.go & transport_method.go 规范)
+    local hy2_inbound_json="[]"
+    if [[ "$hy2_enabled" == "true" && -n "$hy2_pass" ]]; then
+        local hy2_finalmask="null"
+        local has_obfs="false" has_bw="false"
+        [[ -n "$hy2_obfs_pass" ]] && has_obfs="true"
+        if [[ "$hy2_up_mbps" =~ ^[0-9]+$ && "$hy2_down_mbps" =~ ^[0-9]+$ ]] && (( hy2_up_mbps > 0 || hy2_down_mbps > 0 )); then
+            has_bw="true"
+        fi
+
+        if [[ "$has_obfs" == "true" || "$has_bw" == "true" ]]; then
+            hy2_finalmask=$(jq -nc \
+                --argjson has_obfs "$has_obfs" \
+                --arg obfs_pw "$hy2_obfs_pass" \
+                --argjson has_bw "$has_bw" \
+                --argjson up "${hy2_up_mbps:-0}" \
+                --argjson down "${hy2_down_mbps:-0}" \
+                '(
+                    (if $has_obfs then { udp: [{ type: "salamander", settings: { password: $obfs_pw } }] } else {} end)
+                    + (if $has_bw then {
+                        quicParams: (
+                            { congestion: "brutal" }
+                            + (if $up > 0 then { brutalUp: ("\($up) mbps") } else {} end)
+                            + (if $down > 0 then { brutalDown: ("\($down) mbps") } else {} end)
+                        )
+                    } else {} end)
+                )')
+        fi
+
+        hy2_inbound_json=$(jq -nc \
+            --argjson hport "${hy2_port:-443}" \
+            --arg hpass "$hy2_pass" \
+            --arg cfull "$cert_full" \
+            --arg ckey "$cert_key" \
+            --argjson fmask "$hy2_finalmask" \
+            '[{
+                tag: "hysteria2-in",
+                port: $hport,
+                protocol: "hysteria",
+                settings: {
+                    version: 2,
+                    users: [
+                        {
+                            auth: $hpass,
+                            level: 0,
+                            email: "hy2@nodewizard"
+                        }
+                    ]
+                },
+                streamSettings: (
+                    {
+                        network: "hysteria",
+                        security: "tls",
+                        tlsSettings: {
+                            alpn: ["h3"],
+                            certificates: [
+                                {
+                                    certificateFile: $cfull,
+                                    keyFile: $ckey
+                                }
+                            ]
+                        },
+                        hysteriaSettings: {
+                            version: 2,
+                            auth: $hpass,
+                            udpIdleTimeout: 60
+                        }
+                    }
+                    + (if $fmask != null then { finalmask: $fmask } else {} end)
+                ),
+                sniffing: {
+                    enabled: true,
+                    destOverride: ["http", "tls", "quic"]
+                }
+            }]')
+    fi
+
     jq -n \
         --arg access_log "$access_log_val" \
         --arg dns_qs "$dns_query_strat" \
@@ -369,6 +455,7 @@ build_xray_config_json() {
         --arg w_ds "$warp_dom_strat" \
         --arg v6_out "$v6_outbound" \
         --arg w_or_d "$warp_or_direct" \
+        --argjson hy2_in "$hy2_inbound_json" \
         '{
             log: {
                 access: $access_log,
@@ -385,39 +472,42 @@ build_xray_config_json() {
                     "localhost"
                 ]
             },
-            inbounds: [
-                {
-                    tag: "vless-reality-in",
-                    port: $port,
-                    protocol: "vless",
-                    settings: {
-                        clients: [
-                            {
-                                id: $uuid,
-                                flow: "xtls-rprx-vision"
+            inbounds: (
+                [
+                    {
+                        tag: "vless-reality-in",
+                        port: $port,
+                        protocol: "vless",
+                        settings: {
+                            clients: [
+                                {
+                                    id: $uuid,
+                                    flow: "xtls-rprx-vision"
+                                }
+                            ],
+                            decryption: "none"
+                        },
+                        streamSettings: {
+                            network: "tcp",
+                            security: "reality",
+                            realitySettings: {
+                                show: false,
+                                target: $target,
+                                xver: 0,
+                                serverNames: [$sni],
+                                privateKey: $priv,
+                                shortIds: [$sid],
+                                minClientVer: "0.0.0"
                             }
-                        ],
-                        decryption: "none"
-                    },
-                    streamSettings: {
-                        network: "tcp",
-                        security: "reality",
-                        realitySettings: {
-                            show: false,
-                            target: $target,
-                            xver: 0,
-                            serverNames: [$sni],
-                            privateKey: $priv,
-                            shortIds: [$sid],
-                            minClientVer: "0.0.0"
+                        },
+                        sniffing: {
+                            enabled: true,
+                            destOverride: ["http", "tls", "quic"]
                         }
-                    },
-                    sniffing: {
-                        enabled: true,
-                        destOverride: ["http", "tls", "quic"]
                     }
-                }
-            ],
+                ]
+                + $hy2_in
+            ),
             outbounds: (
                 [
                     {
@@ -907,6 +997,25 @@ PYEOF
         ls -1t /usr/local/etc/xray/config.json.bak_* 2>/dev/null | tail -n +6 | xargs -r rm -f 2>/dev/null || true
     fi
 
+    # 读取持久化 Hysteria2 入站状态 (仅在开启且有效证书存在时一并写入 config.json)
+    local hy2_en hy2_port hy2_pass hy2_obfs hy2_up hy2_down hy2_hop
+    hy2_en=$(state_get "hy2_enabled" "false")
+    hy2_port=$(state_get "hy2_port" "443")
+    hy2_pass=$(state_get "hy2_pass" "")
+    hy2_obfs=$(state_get "hy2_obfs_pass" "")
+    hy2_up=$(state_get "hy2_up_mbps" "0")
+    hy2_down=$(state_get "hy2_down_mbps" "0")
+    hy2_hop=$(state_get "hy2_hop_range" "")
+
+    if [[ "$hy2_en" == "true" ]]; then
+        if ! has_valid_tls_cert || [[ -z "$hy2_pass" ]]; then
+            msg_warn "Hysteria2 处于开启状态但未检测到有效 TLS 证书或密码，本次暂跳过 Hysteria2 入站以免 Xray 启动失败。"
+            hy2_en="false"
+        else
+            ensure_cert_permissions
+        fi
+    fi
+
     init_tmp_dir
     local tmp_cfg="${NW_TMP_DIR}/xray_config.json"
     if ! build_xray_config_json \
@@ -914,6 +1023,7 @@ PYEOF
         "$REALITY_TARGET" "$REALITY_SNI" "$REALITY_PRIV_KEY" "$REALITY_SHORT_ID" \
         "$freedom_dom_strat" "$has_warp" "$warp_priv" "$warp_v4" "$warp_v6" \
         "$warp_peer_pub" "$warp_endpoint" "$warp_reserved" "$warp_dom_strat" "${IPV6_STRATEGY:-1}" \
+        "$hy2_en" "$hy2_port" "$hy2_pass" "$hy2_obfs" "$hy2_up" "$hy2_down" "$CERT_FULLCHAIN" "$CERT_PRIVKEY" \
         || ! jq empty "$tmp_cfg" >/dev/null 2>&1; then
         msg_err "jq 生成 Xray 配置文件失败！已保留原有生产配置。"
         return 1
@@ -926,6 +1036,16 @@ PYEOF
 
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qw "active"; then
         ufw allow "${XRAY_PORT}/tcp" comment 'Xray Reality Port' >/dev/null 2>&1 || true
+        if [[ "$hy2_en" == "true" ]]; then
+            ufw allow "${hy2_port}/udp" comment 'Xray Hysteria2 Port' >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if [[ "$hy2_en" == "true" ]]; then
+        ensure_udp_buffer_floor "silent"
+        if [[ -n "$hy2_hop" ]]; then
+            setup_hy2_port_hopping "$hy2_hop" "$hy2_port" "silent" || true
+        fi
     fi
 
     # 7. 配置 Logrotate 轮转规则
@@ -956,9 +1076,366 @@ EOF
         if [[ "${IPV6_STRATEGY:-1}" == "1" ]]; then
             apply_kernel_ipv6_state "disable"
         fi
-        [[ "$run_mode" != "silent" ]] && msg_ok "Xray 核心已成功启动并设置为开机自启！(监听端口: ${XRAY_PORT}/tcp)"
+        local listen_summary="${XRAY_PORT}/tcp"
+        [[ "$hy2_en" == "true" ]] && listen_summary="${listen_summary} + Hysteria2 ${hy2_port}/udp"
+        [[ "$run_mode" != "silent" ]] && msg_ok "Xray 核心已成功启动并设置为开机自启！(监听: ${listen_summary})"
     else
         msg_err "Xray 配置文件测试失败，请执行 xray run -test -c /usr/local/etc/xray/config.json 排查。"
         exit 1
     fi
+}
+
+# ── 5.5 Hysteria2 UDP 缓冲区下限保护 (与 tcpfit 100% 兼容)、端口跳跃与协议管理 ──
+# 仅在系统 rmem_max/wmem_max < 8MB 时写入低优先级 50-nodewizard-udp.conf，绝不覆盖 tcpfit 的 99- 调优值
+ensure_udp_buffer_floor() {
+    local mode="${1:-verbose}"
+    local floor_bytes=8388608 # 8 MB
+    local cur_rmem cur_wmem
+    cur_rmem=$(sysctl -n net.core.rmem_max 2>/dev/null || echo "0")
+    cur_wmem=$(sysctl -n net.core.wmem_max 2>/dev/null || echo "0")
+    [[ "$cur_rmem" =~ ^[0-9]+$ ]] || cur_rmem=0
+    [[ "$cur_wmem" =~ ^[0-9]+$ ]] || cur_wmem=0
+
+    if (( cur_rmem >= floor_bytes && cur_wmem >= floor_bytes )); then
+        [[ "$mode" != "silent" ]] && msg_ok "内核 UDP 缓冲区已达标 (rmem_max=${cur_rmem}, wmem_max=${cur_wmem} >= 8MB)，完整保留现有/tcpfit 调优值。"
+        return 0
+    fi
+
+    local target_rmem=$(( cur_rmem > floor_bytes ? cur_rmem : floor_bytes ))
+    local target_wmem=$(( cur_wmem > floor_bytes ? cur_wmem : floor_bytes ))
+    local udp_sysctl_file="${SYSCTL_UDP_CONF:-/etc/sysctl.d/50-nodewizard-udp.conf}"
+    cat <<EOF > "$udp_sysctl_file"
+# NodeWizard Hysteria2 UDP minimum buffer floor (low priority 50- so tcpfit 99- always takes precedence)
+net.core.rmem_max = ${target_rmem}
+net.core.wmem_max = ${target_wmem}
+EOF
+    sysctl -w net.core.rmem_max="$target_rmem" net.core.wmem_max="$target_wmem" >/dev/null 2>&1 || true
+    [[ "$mode" != "silent" ]] && msg_ok "已补齐 Hysteria2 UDP 缓冲区最低下限至 8MB (${udp_sysctl_file}，与 tcpfit 无冲突)"
+    return 0
+}
+
+# 独立 nftables 表实现 UDP 端口跳跃 (持久化 systemd oneshot，不干扰 UFW 规则链)
+setup_hy2_port_hopping() {
+    local hop_range="$1" # 形如 20000-50000
+    local target_port="${2:-443}"
+    local mode="${3:-verbose}"
+
+    if ! [[ "$hop_range" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+        msg_warn "端口跳跃范围格式无效 (${hop_range})，须形如 20000-50000。"
+        return 1
+    fi
+    local start_p="${BASH_REMATCH[1]}"
+    local end_p="${BASH_REMATCH[2]}"
+    if (( start_p < 1024 || end_p > 65535 || start_p >= end_p )); then
+        msg_warn "端口跳跃范围越界 (${start_p}-${end_p})，须在 1024-65535 且起始小于结束。"
+        return 1
+    fi
+
+    if ! command -v nft >/dev/null 2>&1; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq >/dev/null 2>&1 || true
+        apt-get install -y -qq nftables >/dev/null 2>&1 || true
+    fi
+    if ! command -v nft >/dev/null 2>&1; then
+        msg_warn "未检测到 nft 命令且安装失败，无法启用 nftables UDP 端口跳跃。"
+        return 1
+    fi
+
+    # 先清空可能存在的旧表再原子加载测试
+    nft delete table inet nodewizard_hy2 >/dev/null 2>&1 || true
+    if ! nft -f - <<EOF >/dev/null 2>&1
+table inet nodewizard_hy2 {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        udp dport ${start_p}-${end_p} redirect to :${target_port}
+    }
+}
+EOF
+    then
+        msg_warn "nftables 端口跳跃规则加载失败 (可能容器内核缺少 nft_nat 模块)。"
+        return 1
+    fi
+
+    # 写入干净的可重启加载脚本与 systemd oneshot 服务，确保重启后自动生效
+    mkdir -p /etc/nftables.d
+    cat <<EOF > "$HY2_NFT_FILE"
+#!/usr/sbin/nft -f
+table inet nodewizard_hy2 {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        udp dport ${start_p}-${end_p} redirect to :${target_port}
+    }
+}
+EOF
+    chmod 755 "$HY2_NFT_FILE"
+
+    cat <<EOF > "$HY2_HOP_SERVICE"
+[Unit]
+Description=NodeWizard Hysteria2 UDP Port Hopping (nftables)
+After=network-online.target ufw.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=-/usr/sbin/nft delete table inet nodewizard_hy2
+ExecStart=/usr/sbin/nft -f ${HY2_NFT_FILE}
+ExecStop=-/usr/sbin/nft delete table inet nodewizard_hy2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable nodewizard-hy2-hop.service >/dev/null 2>&1 || true
+
+    # UFW 放行跳跃端口段
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qw "active"; then
+        ufw allow "${start_p}:${end_p}/udp" comment 'Xray Hysteria2 Hop' >/dev/null 2>&1 || true
+    fi
+
+    [[ "$mode" != "silent" ]] && msg_ok "nftables UDP 端口跳跃已生效并持久化: ${BOLD}${GREEN}${start_p}-${end_p}/udp -> :${target_port}${NC}"
+    return 0
+}
+
+clear_hy2_port_hopping() {
+    local old_range
+    old_range=$(state_get "hy2_hop_range" "")
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet nodewizard_hy2 >/dev/null 2>&1 || true
+    fi
+    if [[ -f "$HY2_HOP_SERVICE" ]]; then
+        systemctl disable --now nodewizard-hy2-hop.service >/dev/null 2>&1 || true
+        rm -f "$HY2_HOP_SERVICE"
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    rm -f "$HY2_NFT_FILE" 2>/dev/null || true
+    if [[ -n "$old_range" && "$old_range" =~ ^([0-9]+)-([0-9]+)$ ]] && command -v ufw >/dev/null 2>&1; then
+        ufw delete allow "${BASH_REMATCH[1]}:${BASH_REMATCH[2]}/udp" >/dev/null 2>&1 || true
+    fi
+    state_set "hy2_hop_range" ""
+}
+
+# 交互式启用/重配 Xray 原生 Hysteria2 核心流程
+configure_hysteria2_interactive() {
+    local call_mode="${1:-menu}"
+    if [[ ! -f /usr/local/etc/xray/config.json ]]; then
+        msg_err "尚未部署 Xray 核心，请先在主菜单选择 [1] 或 [4] 完成基础 Xray 部署。"
+        [[ "$call_mode" != "deploy" ]] && read -rp "按回车键返回..." _
+        return 1
+    fi
+
+    local cur_port cur_obfs cur_up cur_hop
+    cur_port=$(state_get "hy2_port" "443")
+    cur_obfs=$(state_get "hy2_obfs_pass" "")
+    cur_up=$(state_get "hy2_up_mbps" "0")
+    cur_hop=$(state_get "hy2_hop_range" "")
+
+    # Step 1: 准备 ACME 真证书 (默认复用已绑定的直连子域名，不需新域名)
+    if ! setup_tls_certificate "false"; then
+        msg_err "未获得有效 TLS 真证书，已中止启用 Hysteria2。"
+        [[ "$call_mode" != "deploy" ]] && read -rp "按回车键继续..." _
+        return 1
+    fi
+
+    local cert_dom default_sni
+    cert_dom=$(get_cert_primary_domain)
+    default_sni=$(state_get "domain_dir" "$cert_dom")
+    if [[ -z "$default_sni" ]] || is_valid_ipv4 "$default_sni"; then
+        default_sni="${cert_dom#\*.}"
+    fi
+
+    echo ""
+    read -rp "请输入 Hysteria2 客户端连接域名/SNI [直接回车默认: ${default_sni}]: " in_hy_sni
+    local new_sni="${in_hy_sni:-$default_sni}"
+    new_sni=$(printf '%s' "$new_sni" | tr -d '[:space:]')
+    # 若尚未记录 domain_dir，顺便同步持久化
+    if [[ -z "$(state_get domain_dir "")" ]] || is_valid_ipv4 "$(state_get domain_dir "")"; then
+        state_set "domain_dir" "$new_sni"
+    fi
+
+    read -rp "请输入 Hysteria2 监听 UDP 端口 [直接回车默认 ${cur_port}，与 VLESS 443/tcp 共存无冲突]: " in_hy_port
+    local new_port="${in_hy_port:-$cur_port}"
+    if ! [[ "$new_port" =~ ^[0-9]+$ ]] || (( new_port < 1 || new_port > 65535 )); then
+        msg_warn "端口无效，回退使用 443。"
+        new_port="443"
+    fi
+
+    # 密码复用或自动生成高熵随机密码
+    local prev_pass new_pass=""
+    prev_pass=$(state_get "hy2_pass" "")
+    if [[ -n "$prev_pass" ]]; then
+        read -rp "检测到已有 Hysteria2 认证密码，是否保留？[Y/n] (默认 Y): " keep_hpw
+        keep_hpw=${keep_hpw:-Y}
+        [[ "$keep_hpw" =~ ^[Yy]$ ]] && new_pass="$prev_pass"
+    fi
+    if [[ -z "$new_pass" ]]; then
+        new_pass=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 24)
+        msg_ok "已生成全新高安全 Hysteria2 认证密码"
+    fi
+
+    # 可选 Salamander 混淆
+    echo ""
+    read -rp "是否开启 Salamander UDP 流量混淆 (防 QUIC 指纹识别，略微增加 CPU)？[y/N] (默认 N): " en_obfs
+    local new_obfs=""
+    if [[ "$en_obfs" =~ ^[Yy]$ ]]; then
+        new_obfs="${cur_obfs:-$(openssl rand -base64 18 | tr -dc 'A-Za-z0-9' | head -c 16)}"
+        msg_ok "已启用 Salamander 混淆"
+    fi
+
+    # 可选服务端 Brutal 带宽上限 (0 = 走自适应 BBR)
+    echo ""
+    echo -e "${YELLOW}💡 带宽设置说明: 留空或填 0 表示使用自适应 BBR (最省心)；如需启用 Brutal 拥塞控制，可填写服务器实际带宽上限 (Mbps)。${NC}"
+    read -rp "服务端下行/上传 Brutal 带宽上限 (Mbps，直接回车默认 ${cur_up:-0}): " in_bw
+    local new_up="${in_bw:-${cur_up:-0}}"
+    [[ "$new_up" =~ ^[0-9]+$ ]] || new_up="0"
+    local new_down="$new_up"
+
+    # 可选 nftables UDP 端口跳跃 (防运营商单端口 UDP QoS)
+    echo ""
+    read -rp "是否开启 nftables UDP 端口跳跃 (默认 20000-50000/udp -> :${new_port}，对抗运营商 UDP 限速)？[y/N] (默认 N): " en_hop
+    local new_hop=""
+    if [[ "$en_hop" =~ ^[Yy]$ ]]; then
+        local def_hop="${cur_hop:-20000-50000}"
+        read -rp "请输入跳跃端口范围 [直接回车默认 ${def_hop}]: " in_hop
+        new_hop="${in_hop:-$def_hop}"
+        new_hop=$(printf '%s' "$new_hop" | tr -d '[:space:]')
+    fi
+
+    # 持久化配置并应用
+    state_set "hy2_enabled" "true"
+    state_set "hy2_port" "$new_port"
+    state_set "hy2_sni" "$new_sni"
+    state_set "hy2_pass" "$new_pass"
+    state_set "hy2_obfs_pass" "$new_obfs"
+    state_set "hy2_up_mbps" "$new_up"
+    state_set "hy2_down_mbps" "$new_down"
+
+    # 若端口变化则清理旧 UFW UDP 规则
+    if [[ "$cur_port" != "$new_port" ]] && command -v ufw >/dev/null 2>&1; then
+        ufw delete allow "${cur_port}/udp" >/dev/null 2>&1 || true
+    fi
+
+    ensure_udp_buffer_floor "verbose"
+
+    if [[ -n "$new_hop" ]]; then
+        clear_hy2_port_hopping
+        if setup_hy2_port_hopping "$new_hop" "$new_port" "verbose"; then
+            state_set "hy2_hop_range" "$new_hop"
+        fi
+    else
+        clear_hy2_port_hopping
+    fi
+
+    msg_info "正在通过纯 jq 热更新 Xray 配置并启动 Hysteria2 入站..."
+    IPV6_STRATEGY="" REALITY_TARGET="" REALITY_SNI="" setup_xray_and_warp "migrate"
+    echo ""
+    msg_ok "Xray 原生 Hysteria2 已上线！(与 VLESS-Reality 共享同一 Xray 进程、WARP 与 IPv6 治理)"
+    echo -e "${YELLOW}⚠️ 别忘了在云服务商安全组放行 ${BOLD}${new_port}/udp${NC}${new_hop:+ 以及 ${BOLD}${new_hop}/udp${NC}}${YELLOW}！输入 ${GREEN}nw link${YELLOW} 即可复制最新双协议配置。${NC}"
+    if [[ "$call_mode" == "menu" ]]; then
+        read -rp "按回车键查看最新客户端配置，或输入 n 返回: " show_lnk
+        if [[ ! "$show_lnk" =~ ^[Nn]$ ]]; then
+            view_client_configs "menu"
+        fi
+    fi
+    return 0
+}
+
+# 交互式开启/配置/关闭 Xray 原生 Hysteria2 (nw hy2)
+manage_hysteria2_menu() {
+    local call_mode="${1:-menu}"
+    while true; do
+        print_banner
+        local cur_en cur_port cur_sni cur_obfs cur_up cur_down cur_hop
+        cur_en=$(state_get "hy2_enabled" "false")
+        cur_port=$(state_get "hy2_port" "443")
+        cur_sni=$(state_get "hy2_sni" "$(get_cert_primary_domain)")
+        cur_obfs=$(state_get "hy2_obfs_pass" "")
+        cur_up=$(state_get "hy2_up_mbps" "0")
+        cur_down=$(state_get "hy2_down_mbps" "0")
+        cur_hop=$(state_get "hy2_hop_range" "")
+
+        echo -e "${BOLD}${CYAN}⚡【Xray 原生 Hysteria2 (UDP/QUIC) 协议管理中心】${NC}\n"
+        if [[ "$cur_en" == "true" ]]; then
+            echo -e "  * 当前状态       : ${BOLD}${GREEN}已启用 (Active)${NC} (与 VLESS-Reality 共享同一 Xray 进程与分流/WARP/IPv6 策略)"
+            echo -e "  * 监听端口       : ${BOLD}${CYAN}${cur_port}/udp${NC}${cur_hop:+ (端口跳跃: ${GREEN}${cur_hop}/udp${NC})}"
+            echo -e "  * TLS 域名 (SNI) : ${BOLD}${cur_sni:-未设置}${NC}"
+            echo -e "  * Salamander 混淆: $( [[ -n "$cur_obfs" ]] && echo -e "${GREEN}已开启${NC}" || echo "未开启 (原生 QUIC)" )"
+            echo -e "  * Brutal 带宽上限: $( (( cur_up > 0 || cur_down > 0 )) && echo "上行 ${cur_up} Mbps / 下行 ${cur_down} Mbps" || echo "自适应 BBR (不限速)" )"
+        else
+            echo -e "  * 当前状态       : ${YELLOW}未启用${NC}"
+            echo -e "  * 说明           : 使用 Xray-core v26.3.27+ 原生 Hysteria2 入站，默认复用 443/udp，零额外进程。"
+        fi
+        echo ""
+        echo -e "请选择操作："
+        echo -e "  ${BOLD}[1]${NC} ${GREEN}🚀 启用 / 重新配置 Xray 原生 Hysteria2 (自动引导 ACME 真证书)${NC}"
+        echo -e "  ${BOLD}[2]${NC} ${RED}🛑 关闭并清理 Hysteria2 入站与端口跳跃规则 (保留 VLESS-Reality 不受影响)${NC}"
+        echo -e "  ${BOLD}[0]${NC} 返回上级菜单"
+        echo "=========================================================================="
+        read -rp "请输入选项编号 [0-2] (默认 1): " hy_opt
+        hy_opt=${hy_opt:-1}
+
+        case "$hy_opt" in
+            1)
+                configure_hysteria2_interactive "$call_mode" || true
+                [[ "$call_mode" == "cli" ]] && return 0
+                ;;
+            2)
+                local old_hp
+                old_hp=$(state_get "hy2_port" "443")
+                clear_hy2_port_hopping
+                if command -v ufw >/dev/null 2>&1; then
+                    ufw delete allow "${old_hp}/udp" >/dev/null 2>&1 || true
+                fi
+                state_set "hy2_enabled" "false"
+                if [[ -f /usr/local/etc/xray/config.json ]]; then
+                    IPV6_STRATEGY="" REALITY_TARGET="" REALITY_SNI="" setup_xray_and_warp "silent"
+                fi
+                msg_ok "Hysteria2 入站与端口跳跃规则已关闭并清理 (VLESS-Reality 保持正常运行)。"
+                sleep 2
+                [[ "$call_mode" == "cli" ]] && return 0
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                msg_warn "输入无效，请重新选择。"
+                sleep 1
+                ;;
+        esac
+    done
+}
+
+# 主菜单 [9] 多协议扩展与真证书管理聚合入口 (后续 v2.7.5 VLESS-XHTTP 也将挂载于此)
+manage_protocols_menu() {
+    while true; do
+        print_banner
+        local hy2_badge cert_badge
+        if [[ "$(state_get hy2_enabled false)" == "true" ]]; then
+            hy2_badge="${GREEN}已启用 ($(state_get hy2_port 443)/udp)${NC}"
+        else
+            hy2_badge="${YELLOW}未启用${NC}"
+        fi
+        if has_valid_tls_cert; then
+            cert_badge="${GREEN}有效 ($(get_cert_primary_domain) / 剩余 $(get_cert_days_left) 天)${NC}"
+        else
+            cert_badge="${YELLOW}未签发${NC}"
+        fi
+        echo -e "${BOLD}${CYAN}🚀【多协议扩展与 ACME 真证书管理中心 (方案 A · 纯 Xray 单核)】${NC}\n"
+        echo -e "  * 主力协议 VLESS-Reality : ${BOLD}${GREEN}运行于 $(state_get xray_port 443)/tcp${NC}"
+        echo -e "  * 扩展协议 Hysteria2     : ${hy2_badge}"
+        echo -e "  * ACME 真证书状态        : ${cert_badge}\n"
+        echo -e "请选择操作："
+        echo -e "  ${BOLD}[1]${NC} ${GREEN}⚡ 管理 Xray 原生 Hysteria2 (443/udp + 可选 Salamander 混淆 / 端口跳跃)${NC}"
+        echo -e "  ${BOLD}[2]${NC} ${CYAN}🔐 管理 ACME 真证书 (Cloudflare API DNS-01 首选 / HTTP-01 备用 / 自动续签)${NC}"
+        echo -e "  ${BOLD}[0]${NC} 返回上级主菜单"
+        echo "=========================================================================="
+        read -rp "请输入选项编号 [0-2] (默认 1): " p_opt
+        p_opt=${p_opt:-1}
+        case "$p_opt" in
+            1) manage_hysteria2_menu "menu" ;;
+            2) manage_cert_menu "menu" ;;
+            0) return ;;
+            *) msg_warn "输入无效，请重新选择。"; sleep 1 ;;
+        esac
+    done
 }
