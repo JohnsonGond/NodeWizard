@@ -362,4 +362,23 @@ echo "$out_xh_rel" | grep -q 'mode: stream-one'
 echo "$out_xh_rel" | grep -q 'vless://uuid-123@us1-dir.example.com:2053?encryption=none&security=reality&sni=www.popsci.com&fp=chrome&pbk=pub-xyz&sid=abcdef12&type=xhttp&path=%2Fcdnpath123&mode=stream-one#'
 echo "PASS: render_client_configs (VLESS-XHTTP CDN & Reality Mihomo YAML + vless:// URI)"
 
+# 16. is_valid_acme_email & ensure_acme_valid_account_email auto-repair for invalid VPS hostnames
+is_valid_acme_email "admin@us1-dir.example.com"
+! is_valid_acme_email "admin@ubuntu-vps"
+! is_valid_acme_email "admin@nodewizard.local"
+! is_valid_acme_email "admin@localhost"
+! is_valid_acme_email ""
+
+ACME_ACCOUNT_CONF="${NW_TMP_DIR}/acme_account.conf"
+cat <<'EOF' > "$ACME_ACCOUNT_CONF"
+LOG_FILE="/root/.acme.sh/acme.sh.log"
+ACCOUNT_EMAIL='admin@racknerd-vps'
+EOF
+state_set "acme_email" ""
+ensure_acme_valid_account_email "*.myreal.org"
+grep -q "^ACCOUNT_EMAIL='admin@myreal.org'$" "$ACME_ACCOUNT_CONF"
+grep -q '^LOG_FILE=' "$ACME_ACCOUNT_CONF"
+[[ "$(stat -c '%a' "$ACME_ACCOUNT_CONF")" == "600" ]]
+echo "PASS: is_valid_acme_email & ensure_acme_valid_account_email (auto-repairs invalid hostname email)"
+
 echo "ALL NODEWIZARD TESTS PASSED!"

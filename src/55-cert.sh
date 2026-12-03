@@ -106,8 +106,56 @@ ensure_cert_permissions() {
     fi
 }
 
+# 校验邮箱域名是否具备合法公网后缀 (防止 VPS 主机名/nodewizard.local 触发 Let's Encrypt invalidContact 400 错误)
+is_valid_acme_email() {
+    local email="${1,,}"
+    [[ "$email" =~ ^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$ ]] || return 1
+    local domain="${email#*@}"
+    case "$domain" in
+        *.local|*.localhost|*.lan|*.internal|*.home|*.invalid|*.test|*.example|localhost)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# 依据目标真域名推导合法 ACME 联系邮箱，并自动修复 /root/.acme.sh/account.conf 中残留的非法 ACCOUNT_EMAIL
+ensure_acme_valid_account_email() {
+    local primary_domain="${1:-}"
+    local acct_conf="${ACME_ACCOUNT_CONF:-/root/.acme.sh/account.conf}"
+    local clean_dom="${primary_domain#\*.}"
+
+    local fallback_email=""
+    local saved_email
+    saved_email=$(state_get "acme_email" "")
+    if is_valid_acme_email "$saved_email"; then
+        fallback_email="$saved_email"
+    elif [[ -n "$clean_dom" ]] && is_valid_acme_email "admin@${clean_dom}"; then
+        fallback_email="admin@${clean_dom}"
+    fi
+
+    if [[ -f "$acct_conf" ]]; then
+        local cur_email
+        cur_email=$(grep -m1 '^ACCOUNT_EMAIL=' "$acct_conf" 2>/dev/null | cut -d'=' -f2- | tr -d "'\"[:space:]" || echo "")
+        if ! is_valid_acme_email "$cur_email" && [[ -n "$fallback_email" ]]; then
+            local tmp_acct="${acct_conf}.nw_tmp.$$"
+            grep -v '^ACCOUNT_EMAIL=' "$acct_conf" > "$tmp_acct" 2>/dev/null || true
+            printf "ACCOUNT_EMAIL='%s'\n" "$fallback_email" >> "$tmp_acct"
+            mv -f "$tmp_acct" "$acct_conf"
+            chmod 600 "$acct_conf" 2>/dev/null || true
+            msg_info "已自动修正 acme.sh 账户联系邮箱为合法公网域名: ${fallback_email}"
+        fi
+    fi
+
+    if [[ -n "$fallback_email" ]]; then
+        state_set "acme_email" "$fallback_email"
+    fi
+}
+
 ensure_acmesh_installed() {
+    local primary_domain="${1:-}"
     if [[ -x "$ACME_BIN" ]]; then
+        ensure_acme_valid_account_email "$primary_domain"
         return 0
     fi
     msg_info "正在安装轻量 ACME 自动签发与续签引擎 (acme.sh)..."
@@ -116,15 +164,24 @@ ensure_acmesh_installed() {
     apt-get install -y -qq curl socat cron openssl ca-certificates >/dev/null 2>&1 || true
     systemctl enable --now cron >/dev/null 2>&1 || true
 
-    local acme_email
+    local acme_email clean_dom="${primary_domain#\*.}"
     acme_email=$(state_get "acme_email" "")
-    if [[ -z "$acme_email" ]]; then
-        acme_email="admin@$(hostname -f 2>/dev/null || echo 'nodewizard.local')"
+    if ! is_valid_acme_email "$acme_email"; then
+        if [[ -n "$clean_dom" ]] && is_valid_acme_email "admin@${clean_dom}"; then
+            acme_email="admin@${clean_dom}"
+        else
+            acme_email=""
+        fi
     fi
-    if curl -fsSL --max-time 20 https://get.acme.sh | sh -s email="$acme_email" >/dev/null 2>&1; then
+
+    local -a install_args=()
+    [[ -n "$acme_email" ]] && install_args=("email=${acme_email}")
+
+    if curl -fsSL --max-time 20 https://get.acme.sh | sh -s "${install_args[@]}" >/dev/null 2>&1; then
         if [[ -x "$ACME_BIN" ]]; then
             "$ACME_BIN" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
             "$ACME_BIN" --upgrade --auto-upgrade >/dev/null 2>&1 || true
+            ensure_acme_valid_account_email "$primary_domain"
             msg_ok "acme.sh 安装就绪 (默认 CA: Let's Encrypt，已开启自动续签计划任务)"
             return 0
         fi
@@ -151,7 +208,7 @@ issue_cert_cloudflare_dns01() {
     local primary_domain="$1"
     local extra_domains_csv="${2:-}"
 
-    ensure_acmesh_installed || return 1
+    ensure_acmesh_installed "$primary_domain" || return 1
 
     # 读取或引导输入最小权限 Cloudflare API Token (仅需 Zone:DNS:Edit)
     local saved_cf_token=""
@@ -226,7 +283,7 @@ issue_cert_cloudflare_dns01() {
 issue_cert_http01() {
     local primary_domain="$1"
 
-    ensure_acmesh_installed || return 1
+    ensure_acmesh_installed "$primary_domain" || return 1
 
     # 检查 80 端口占用情况
     local occ80
