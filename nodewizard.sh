@@ -8,15 +8,18 @@
 #
 #        🧙‍♂️ Cloud Infrastructure Node Provisioning Wizard (NodeWizard)
 # ==============================================================================
+# NOTE: This file is generated from src/*.sh via ./scripts/build.sh.
+#       Edit modules under src/ and run ./scripts/build.sh to rebuild.
+# ==============================================================================
 # 适用系统: Debian 11/12+, Ubuntu 22.04/24.04+ (x86_64 / arm64)
 # 核心特性:
-#   1. 交互式导航: 启动菜单控制，支持“全量交付”、“配置巡检”、“安全加固”、“仅代理核心”、“提取链接”、“IPv6策略管理”、“节点体检与日志”
-#   2. 幂等与可复跑: 智能识别已有配置与持久化状态，复跑时无缝保留已有 UUID/Reality 密钥、域名绑定与已有用户
-#   3. 权限与账户: 智能检测已有 sudoer 运维用户并支持直接复用，visudo 语法校验 + 公钥格式强校验防锁死
-#   4. SSH 智能感知: 通过 sshd -T 精确识别生效配置，00-nodewizard.conf 高优先级加固，换端口自动清理旧 UFW 规则
-#   5. IPv6 自由管控: 支持系统内核彻底禁用、代理层出站阻断、WARP IPv6 兜底与一键恢复出厂双栈
-#   6. 动态地理感知: 自适应识别节点国别城市，实测探测 Reality 伪装源站 TLS1.3/H2 与 RTT 延迟
-#   7. 深度代理分流: 优先黑洞拦截内网/BT/Geolocation 定位 API (防 IPv6 策略绕过) + Google Play 走 WARP
+#   1. 交互式导航: 支持全量交付、配置巡检、安全加固、仅代理核心、提取链接、IPv6治理、热升级与节点体检
+#   2. 幂等与可复跑: 持久化状态文件 (/usr/local/etc/nodewizard/state.json)，无缝保留凭据、域名与个性化配置
+#   3. 老机无缝热升级: 一键同步基座热补丁 (Fail2ban/自动安全更新/内核防泛洪/旧备份权限)，零 SSH 断连风险
+#   4. SSH 智能感知: sshd -T 精确巡检 + 00-nodewizard.conf 高优先级加固 + 公钥强校验防锁死
+#   5. IPv6 自由管控: 支持系统内核禁用、代理层出站阻断、WARP IPv6 兜底与一键恢复双栈
+#   6. 动态地理与源站探测: 自动识别归属地，实测探测 Reality 伪装源站 TLS1.3/H2/RTT 及 WARP 真实出口
+#   7. 深度代理分流: 纯 jq 结构化配置，优先黑洞拦截内网/BT/Geolocation 定位 API + WARP 多 Endpoint 优选
 #   8. 社区生态解耦: 动态硬件调优委托 tcpfit，巡检哨兵直接拉起官方 IP-Sentinel 原生向导
 # ==============================================================================
 
@@ -38,17 +41,28 @@ msg_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 msg_err()  { echo -e "${RED}[ERR ]${NC} $*"; }
 msg_step() { echo -e "\n${BOLD}${BLUE}==>${NC} ${BOLD}$*${NC}"; }
 
-NW_VERSION="v2.6.0"
+NW_VERSION="v2.6.5"
 NW_UPDATED="2026-12-02"
 XRAY_CLASSIC_VER="v26.7.28"
 DEFAULT_SAFE_USER="safeuser"
 SCRIPT_URL="https://raw.githubusercontent.com/JohnsonGond/NodeWizard/main/nodewizard.sh"
+SCRIPT_SHA256_URL="https://raw.githubusercontent.com/JohnsonGond/NodeWizard/main/nodewizard.sh.sha256"
 SHORT_URL="https://nw.531555.xyz"
 INSTALL_PATH="/usr/local/bin/nw"
 ALIAS_PATH="/usr/local/bin/nodewiz"
 STATE_DIR="/usr/local/etc/nodewizard"
 STATE_FILE="${STATE_DIR}/state.json"
 NW_TMP_DIR=""
+
+# Cloudflare WARP 备选 Endpoint 列表 (优先 2408，遇机房限速/阻断自动轮询)
+WARP_ENDPOINTS=(
+    "162.159.192.1:2408"
+    "162.159.193.1:2408"
+    "162.159.192.1:500"
+    "162.159.193.1:1701"
+    "162.159.192.1:4500"
+    "162.159.193.1:854"
+)
 
 # 全局状态变量初始化 (防 set -u 未定义报错)
 MAINT_USER=""
@@ -70,6 +84,8 @@ NODE_COUNTRY="United States"
 NODE_CITY="Los Angeles"
 NODE_ISP="Cloud Provider"
 NODE_FLAG="🇺🇸"
+OS_NAME="linux"
+OS_VER=""
 
 # ── 0. 安全临时目录、持久化状态与基础公共工具函数 ─────────────────────────────
 init_tmp_dir() {
@@ -82,7 +98,7 @@ init_tmp_dir() {
 cleanup_tmp() {
     if [[ -n "${NW_TMP_DIR:-}" && -d "$NW_TMP_DIR" ]]; then
         local f
-        for f in "$NW_TMP_DIR"/*ed25519* "$NW_TMP_DIR"/*emergency* "$NW_TMP_DIR"/*warp_creds*; do
+        for f in "$NW_TMP_DIR"/*ed25519* "$NW_TMP_DIR"/*emergency* "$NW_TMP_DIR"/*warp_creds* "$NW_TMP_DIR"/*warp_probe*; do
             [[ -f "$f" ]] && (shred -u "$f" 2>/dev/null || rm -f "$f")
         done
         rm -rf "$NW_TMP_DIR" 2>/dev/null || true
@@ -198,7 +214,6 @@ validate_ssh_pubkey() {
     init_tmp_dir
     local tmp_pub="${NW_TMP_DIR}/check_key.pub"
     while IFS= read -r line; do
-        # 去除首尾空白与 CR
         line=$(printf '%s' "$line" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
         [[ -z "$line" || "$line" == \#* ]] && continue
         printf '%s\n' "$line" > "$tmp_pub"
@@ -215,7 +230,59 @@ validate_ssh_pubkey() {
     return 1
 }
 
-# ── 1. 终端横幅 ─────────────────────────────────────────────────────────────
+# 辅助函数: 计算可用随机高位端口 (>30000)
+get_random_high_port() {
+    local port
+    while true; do
+        port=$(shuf -i 35000-65000 -n 1)
+        if ! ss -tuln 2>/dev/null | grep -qE ":${port}([[:space:]]|$)"; then
+            echo "$port"
+            return
+        fi
+    done
+}
+
+# 辅助函数: 精确读取当前生效的 SSH 配置 (sshd -T 优先)
+get_effective_sshd_opt() {
+    local opt_key="$1"
+    if command -v sshd >/dev/null 2>&1; then
+        sshd -T 2>/dev/null | awk -v k="$opt_key" 'tolower($1) == tolower(k) { print tolower($2); exit }' || echo ""
+    else
+        echo ""
+    fi
+}
+
+get_current_ssh_port() {
+    local current_port=22
+    local p=""
+    p=$(get_effective_sshd_opt "port")
+    if ! [[ "$p" =~ ^[0-9]+$ ]]; then
+        p=""
+    fi
+    if [[ -z "$p" ]]; then
+        p=$(ss -tlnp 2>/dev/null | grep -E 'users:\(\("sshd"' | awk '{print $4}' | awk -F':' '{print $NF}' | grep -E '^[0-9]+$' | head -n1 || echo "")
+    fi
+    if [[ -z "$p" ]]; then
+        p=$(grep -RhE "^[[:space:]]*Port[[:space:]]+[0-9]+" /etc/ssh/sshd_config.d/ /etc/ssh/sshd_config 2>/dev/null | awk '{print $2}' | head -n1 || echo "")
+    fi
+    [[ -n "$p" ]] && current_port="$p"
+    echo "$current_port"
+}
+
+# 辅助函数: 探测已有具备 sudo 权限的非 root 用户
+detect_existing_sudoers() {
+    local sudoers=()
+    while IFS=: read -r username _ uid _ _ home shell; do
+        if [[ "$uid" -ge 1000 && "$uid" -lt 65000 && "$shell" != */nologin && "$shell" != */false ]]; then
+            if id -nG "$username" 2>/dev/null | grep -qw -E "sudo|wheel" || grep -rq "^[[:space:]]*${username}[[:space:]]" /etc/sudoers /etc/sudoers.d/ 2>/dev/null; then
+                sudoers+=("$username")
+            fi
+        fi
+    done < /etc/passwd
+    echo "${sudoers[@]}"
+}
+
+# ── 1. 终端横幅、版本检测、Xray 双轨安装与 SHA256 校验自更新 ─────────────────
 print_banner() {
     [[ -t 1 && "${TERM:-dumb}" != "dumb" && "${TERM:-unknown}" != "unknown" ]] && clear 2>/dev/null || true
     echo -e "${CYAN}${BOLD}"
@@ -228,14 +295,13 @@ print_banner() {
 BANNER
     echo -e "${NC}"
     echo -e "  ${BOLD}${MAGENTA}🧙‍♂️ Cloud Infrastructure Node Provisioning Wizard (NodeWizard ${GREEN}${NW_VERSION}${MAGENTA})${NC}"
-    echo -e "  ${CYAN}工业级基座加固 · 动态地理感知 · Xray+WARP 深度路由 · 快捷命令: ${BOLD}${GREEN}nw${NC}${CYAN} / ${BOLD}${GREEN}nodewiz${NC}"
+    echo -e "  ${CYAN}工业级基座加固 · 老机无损热补丁 · Xray+WARP 深度路由 · 快捷命令: ${BOLD}${GREEN}nw${NC}${CYAN} / ${BOLD}${GREEN}nodewiz${NC}"
     echo "=========================================================================="
     echo ""
 }
 
 get_remote_version() {
     local r_ver=""
-    # 安全优先：优先从 GitHub 官方源拉取，短链仅作为备用降级源
     r_ver=$(curl -fsSL --max-time 4 "$SCRIPT_URL" 2>/dev/null | grep -m1 '^NW_VERSION=' | cut -d'"' -f2 || true)
     if [[ -z "$r_ver" ]]; then
         r_ver=$(curl -fsSL --max-time 3 "$SHORT_URL" 2>/dev/null | grep -m1 '^NW_VERSION=' | cut -d'"' -f2 || true)
@@ -321,23 +387,41 @@ install_xray_core_by_track() {
     return 0
 }
 
-# ── 2. 运行权限校验、快捷命令安装与自动更新 ─────────────────────────────────
+# 校验下载脚本的 SHA256 完整性 (若远端存在 .sha256 则强校验，不匹配直接拒绝)
+verify_script_sha256() {
+    local script_file="$1"
+    command -v sha256sum >/dev/null 2>&1 || return 0
+    local remote_sha_line expected_sha actual_sha
+    remote_sha_line=$(curl -fsSL --max-time 8 "$SCRIPT_SHA256_URL" 2>/dev/null || echo "")
+    expected_sha=$(echo "$remote_sha_line" | awk '{print $1}')
+    if [[ -z "$expected_sha" || ! "$expected_sha" =~ ^[a-fA-F0-9]{64}$ ]]; then
+        return 2 # 远端暂未提供有效 .sha256 (向后兼容旧版)
+    fi
+    actual_sha=$(sha256sum "$script_file" | awk '{print $1}')
+    if [[ "${actual_sha,,}" == "${expected_sha,,}" ]]; then
+        return 0
+    fi
+    return 1
+}
+
 ensure_shortcut_installed() {
-    # 如果当前是从本地有效脚本文件启动，直接同步到 /usr/local/bin/nw
     if [[ -f "$0" && "$0" != "$INSTALL_PATH" && "$0" != "$ALIAS_PATH" ]] && grep -q "NodeWizard" "$0" 2>/dev/null; then
         cp -f "$0" "$INSTALL_PATH" 2>/dev/null || true
         chmod +x "$INSTALL_PATH" 2>/dev/null || true
         ln -sf "$INSTALL_PATH" "$ALIAS_PATH" 2>/dev/null || true
     elif [[ ! -f "$INSTALL_PATH" ]]; then
-        # 如果是通过 curl | bash 或 bash -c "$(curl ...)" 启动且本地尚未固化 nw
         if command -v curl >/dev/null 2>&1; then
             init_tmp_dir
             local tmp_dl="${NW_TMP_DIR}/nodewizard_init.sh"
             if curl -fsSL --max-time 10 "$SCRIPT_URL" -o "$tmp_dl" 2>/dev/null || curl -fsSL --max-time 10 "$SHORT_URL" -o "$tmp_dl" 2>/dev/null; then
                 if bash -n "$tmp_dl" 2>/dev/null && grep -q "NodeWizard" "$tmp_dl" 2>/dev/null; then
-                    mv -f "$tmp_dl" "$INSTALL_PATH"
-                    chmod +x "$INSTALL_PATH"
-                    ln -sf "$INSTALL_PATH" "$ALIAS_PATH" 2>/dev/null || true
+                    local sha_rc=0
+                    verify_script_sha256 "$tmp_dl" || sha_rc=$?
+                    if [[ "$sha_rc" -ne 1 ]]; then
+                        mv -f "$tmp_dl" "$INSTALL_PATH"
+                        chmod +x "$INSTALL_PATH"
+                        ln -sf "$INSTALL_PATH" "$ALIAS_PATH" 2>/dev/null || true
+                    fi
                 fi
             fi
             rm -f "$tmp_dl" 2>/dev/null || true
@@ -361,27 +445,41 @@ update_script() {
         fi
     fi
 
-    if bash -n "$tmp_up" 2>/dev/null && grep -q "NodeWizard" "$tmp_up" 2>/dev/null; then
-        local new_ver
-        new_ver=$(grep -m1 '^NW_VERSION=' "$tmp_up" 2>/dev/null | cut -d'"' -f2 || echo "$NW_VERSION")
-        mv -f "$tmp_up" "$INSTALL_PATH"
-        chmod +x "$INSTALL_PATH"
-        ln -sf "$INSTALL_PATH" "$ALIAS_PATH" 2>/dev/null || true
-        # 若当前目录下存在同源 nodewizard.sh (且非 git 工作区)，同步更新
-        if [[ -f "./nodewizard.sh" && ! -d "./.git" ]]; then
-            cp -f "$INSTALL_PATH" "./nodewizard.sh" 2>/dev/null || true
-        fi
-        msg_ok "NodeWizard 已成功通过 ${src_used} 更新: ${BOLD}${YELLOW}${NW_VERSION}${NC} -> ${BOLD}${GREEN}${new_ver}${NC} (快捷命令: nw / nodewiz)"
-        sleep 1
-        if [[ -n "$next_action" ]]; then
-            exec "$INSTALL_PATH" "$next_action"
-        else
-            exec "$INSTALL_PATH"
-        fi
-    else
+    if ! (bash -n "$tmp_up" 2>/dev/null && grep -q "NodeWizard" "$tmp_up" 2>/dev/null); then
         rm -f "$tmp_up" 2>/dev/null || true
         msg_err "下载的脚本未通过语法完整性校验，已中止更新。"
         return 1
+    fi
+
+    local sha_rc=0 sha_badge=""
+    verify_script_sha256 "$tmp_up" || sha_rc=$?
+    if [[ "$sha_rc" -eq 0 ]]; then
+        sha_badge=" | SHA256 校验通过 ✅"
+    elif [[ "$sha_rc" -eq 1 ]]; then
+        rm -f "$tmp_up" 2>/dev/null || true
+        msg_err "安全拦截：下载脚本的 SHA256 哈希与 GitHub 官方校验文件不匹配！已中止更新。"
+        return 1
+    else
+        sha_badge=" | 仅语法校验 (远端无 .sha256)"
+    fi
+
+    local new_ver new_updated
+    new_ver=$(grep -m1 '^NW_VERSION=' "$tmp_up" 2>/dev/null | cut -d'"' -f2 || echo "$NW_VERSION")
+    new_updated=$(grep -m1 '^NW_UPDATED=' "$tmp_up" 2>/dev/null | cut -d'"' -f2 || echo "")
+    msg_info "版本对比: ${BOLD}${YELLOW}${NW_VERSION}${NC} (${NW_UPDATED}) -> ${BOLD}${GREEN}${new_ver}${NC} (${new_updated}) [${src_used}${sha_badge}]"
+
+    mv -f "$tmp_up" "$INSTALL_PATH"
+    chmod +x "$INSTALL_PATH"
+    ln -sf "$INSTALL_PATH" "$ALIAS_PATH" 2>/dev/null || true
+    if [[ -f "./nodewizard.sh" && ! -d "./.git" ]]; then
+        cp -f "$INSTALL_PATH" "./nodewizard.sh" 2>/dev/null || true
+    fi
+    msg_ok "NodeWizard 已成功更新至 ${BOLD}${GREEN}${new_ver}${NC} (快捷命令: nw / nodewiz)"
+    sleep 1
+    if [[ -n "$next_action" ]]; then
+        exec "$INSTALL_PATH" "$next_action"
+    else
+        exec "$INSTALL_PATH"
     fi
 }
 
@@ -398,14 +496,12 @@ check_environment() {
 
     init_tmp_dir
 
-    # 修复 curl ... | bash 管道模式下标准输入被抢占导致 read 跳过的问题
     if [[ ! -t 0 && -e /dev/tty ]]; then
         if ( : < /dev/tty ) 2>/dev/null; then
             exec < /dev/tty
         fi
     fi
 
-    # 自动校正 /etc/hosts 缺失本机 hostname 问题 (消除云主机 sudo 5秒延迟与解析报错)
     ensure_hosts_entry "false"
 
     if [[ -f /etc/os-release ]]; then
@@ -426,7 +522,7 @@ check_environment() {
     ensure_shortcut_installed
 }
 
-# ── 3. 动态地理与 IP 探测 (免 jq 依赖，兼容纯净裸机首次启动) ─────────────────
+# ── 2. 动态地理探测与 Reality 伪装源站健康探测 ────────────────────────────────
 extract_json_str() {
     local json="$1"
     local key="$2"
@@ -459,7 +555,6 @@ detect_node_geo() {
 
     local geo_ok=false
     if [[ "$SERVER_IP" != "127.0.0.1" ]]; then
-        # 优先使用 HTTPS 地理接口 (ipwho.is)，失败时降级至 ip-api.com
         local geo_https
         geo_https=$(curl -fsSL4 --max-time 4 "https://ipwho.is/${SERVER_IP}" 2>/dev/null || echo "")
         if [[ -n "$geo_https" ]] && echo "$geo_https" | grep -q '"success":true'; then
@@ -514,62 +609,43 @@ detect_node_geo() {
     esac
 }
 
-# ── 4. 辅助函数: 计算可用随机高位端口 (>30000) ───────────────────────────────
-get_random_high_port() {
-    local port
-    while true; do
-        port=$(shuf -i 35000-65000 -n 1)
-        if ! ss -tuln 2>/dev/null | grep -qE ":${port}([[:space:]]|$)"; then
-            echo "$port"
-            return
-        fi
-    done
-}
+probe_reality_target() {
+    local target="$1"
+    local host="${target%%:*}"
+    local port="${target##*:}"
+    [[ "$port" == "$host" || -z "$port" ]] && port="443"
 
-# ── 5. 辅助函数: 精确读取当前生效的 SSH 配置 (sshd -T 优先) ──────────────────
-get_effective_sshd_opt() {
-    local opt_key="$1"
-    if command -v sshd >/dev/null 2>&1; then
-        sshd -T 2>/dev/null | awk -v k="$opt_key" 'tolower($1) == tolower(k) { print tolower($2); exit }' || echo ""
+    local tls_out="" tls_ok=false alpn_h2=false rtt_ms="N/A"
+    if command -v openssl >/dev/null 2>&1; then
+        tls_out=$(timeout 5 openssl s_client -connect "${host}:${port}" -servername "$host" -tls1_3 -alpn h2 </dev/null 2>/dev/null || true)
+        if echo "$tls_out" | grep -qE 'TLSv1\.3|Protocol[[:space:]]*:[[:space:]]*TLSv1\.3'; then
+            tls_ok=true
+        fi
+        if echo "$tls_out" | grep -qE 'ALPN protocol:[[:space:]]*h2'; then
+            alpn_h2=true
+        fi
+    fi
+
+    if command -v curl >/dev/null 2>&1; then
+        local t_conn
+        t_conn=$(curl -s4I --max-time 4 -o /dev/null -w '%{time_connect}' "https://${host}:${port}" 2>/dev/null || echo "")
+        if [[ "$t_conn" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+            rtt_ms=$(awk -v t="$t_conn" 'BEGIN { printf "%.1f ms", t * 1000 }')
+        fi
+    fi
+
+    if [[ "$tls_ok" == "true" ]]; then
+        local h2_badge="${GREEN}h2 ✅${NC}"
+        [[ "$alpn_h2" == "false" ]] && h2_badge="${YELLOW}未协商 h2 ⚠️${NC}"
+        msg_ok "伪装源站体检通过: ${BOLD}${host}:${port}${NC} [TLS 1.3 ✅ | ALPN: ${h2_badge} | TCP 建连 RTT: ${CYAN}${rtt_ms}${NC}]"
+        return 0
     else
-        echo ""
+        msg_warn "伪装源站体检异常: ${BOLD}${host}:${port}${NC} 未能完成 TLS 1.3 握手 (RTT: ${rtt_ms})，Reality 可能握手失败！"
+        return 1
     fi
 }
 
-get_current_ssh_port() {
-    local current_port=22
-    local p=""
-    # 1. 优先使用 sshd -T 解析 OpenSSH 最终生效端口 (彻底规避 ssh.socket 显示 systemd 与 First-match 误判)
-    p=$(get_effective_sshd_opt "port")
-    if ! [[ "$p" =~ ^[0-9]+$ ]]; then
-        p=""
-    fi
-    # 2. 备用: 仅精确匹配 sshd 进程监听端口
-    if [[ -z "$p" ]]; then
-        p=$(ss -tlnp 2>/dev/null | grep -E 'users:\(\("sshd"' | awk '{print $4}' | awk -F':' '{print $NF}' | grep -E '^[0-9]+$' | head -n1 || echo "")
-    fi
-    # 3. 兜底: 静态读取配置
-    if [[ -z "$p" ]]; then
-        p=$(grep -RhE "^[[:space:]]*Port[[:space:]]+[0-9]+" /etc/ssh/sshd_config.d/ /etc/ssh/sshd_config 2>/dev/null | awk '{print $2}' | head -n1 || echo "")
-    fi
-    [[ -n "$p" ]] && current_port="$p"
-    echo "$current_port"
-}
-
-# ── 6. 辅助函数: 探测已有具备 sudo 权限的非 root 用户 ────────────────────────
-detect_existing_sudoers() {
-    local sudoers=()
-    while IFS=: read -r username _ uid _ _ home shell; do
-        if [[ "$uid" -ge 1000 && "$uid" -lt 65000 && "$shell" != */nologin && "$shell" != */false ]]; then
-            if id -nG "$username" 2>/dev/null | grep -qw -E "sudo|wheel" || grep -rq "^[[:space:]]*${username}[[:space:]]" /etc/sudoers /etc/sudoers.d/ 2>/dev/null; then
-                sudoers+=("$username")
-            fi
-        fi
-    done < /etc/passwd
-    echo "${sudoers[@]}"
-}
-
-# ── 7. 核心看板: 巡检当前节点配置状态 ─────────────────────────────────────────
+# ── 3. 配置巡检看板、客户端订阅渲染引擎与节点域名/别名管理 ────────────────────
 audit_node_status() {
     print_banner
     echo -e "${BOLD}${CYAN}🔍【当前节点系统与服务配置巡检看板】${NC}\n"
@@ -652,7 +728,7 @@ audit_node_status() {
     if [[ -f /etc/apt/apt.conf.d/20auto-upgrades ]] && grep -q 'Unattended-Upgrade "1"' /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null; then
         echo -e "  无人值守安全更新  : ${BOLD}${GREEN}已启用 (unattended-upgrades)${NC}"
     else
-        echo -e "  无人值守安全更新  : ${YELLOW}未启用${NC}"
+        echo -e "  无人值守安全更新  : ${YELLOW}未启用 (可运行 nw patch 补齐)${NC}"
     fi
 
     # 4. 内核与网络调度
@@ -682,7 +758,7 @@ audit_node_status() {
     if [[ "$mptcp_en" == "0" ]]; then
         echo -e "  内核 MPTCP 状态   : ${BOLD}${GREEN}已禁用 (net.mptcp.enabled=0，已封堵内核 MPTCP 漏洞)${NC}"
     else
-        echo -e "  内核 MPTCP 状态   : ${YELLOW}启用中 (建议通过 [7] 升级加固为禁用)${NC}"
+        echo -e "  内核 MPTCP 状态   : ${YELLOW}启用中 (建议运行 nw patch 加固)${NC}"
     fi
 
     # 5. Xray 代理核心与分流矩阵
@@ -699,7 +775,7 @@ audit_node_status() {
             echo -e "  握手加密轨道      : ${BOLD}${GREEN}🛡️ 中转稳连经典轨道 (X25519 | 首包 ~500B 单包 | 跨中转防断流)${NC}"
         fi
         if [[ -f /usr/local/etc/xray/config.json ]] && command -v jq >/dev/null 2>&1; then
-            local curr_port curr_sni curr_uuid min_ver acc_log saved_dir saved_rly
+            local curr_port curr_sni curr_uuid min_ver acc_log saved_dir saved_rly saved_alias warp_ep
             curr_port=$(jq -r '.inbounds[0].port // 443' /usr/local/etc/xray/config.json 2>/dev/null)
             curr_sni=$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0] // "未知"' /usr/local/etc/xray/config.json 2>/dev/null)
             curr_uuid=$(jq -r '.inbounds[0].settings.clients[0].id // "未知"' /usr/local/etc/xray/config.json 2>/dev/null)
@@ -707,19 +783,22 @@ audit_node_status() {
             acc_log=$(jq -r '.log.access // "none"' /usr/local/etc/xray/config.json 2>/dev/null)
             saved_dir=$(state_get "domain_dir" "")
             saved_rly=$(state_get "domain_rly" "")
+            saved_alias=$(state_get "node_alias" "")
             echo -e "  VLESS 监听端口    : ${BOLD}${curr_port}/tcp${NC}"
             echo -e "  Reality 伪装源站  : ${BOLD}${CYAN}${curr_sni}${NC} (minClientVer: ${min_ver})"
             echo -e "  当前客户端 UUID   : ${curr_uuid}"
             if [[ -n "$saved_dir" || -n "$saved_rly" ]]; then
                 echo -e "  已持久化绑定域名  : 直连=${CYAN}${saved_dir:-未绑定}${NC} / 中继=${CYAN}${saved_rly:-同直连}${NC}"
+            else
+                echo -e "  已持久化绑定域名  : ${YELLOW}未绑定 (可运行 nw domain 补录)${NC}"
             fi
+            [[ -n "$saved_alias" ]] && echo -e "  节点自定义别名    : ${BOLD}${saved_alias}${NC}"
             if [[ "$acc_log" == "none" || -z "$acc_log" ]]; then
                 echo -e "  Access 访问日志   : ${BOLD}${GREEN}隐私无日志模式 (none)${NC}"
             else
                 echo -e "  Access 访问日志   : ${acc_log}"
             fi
 
-            # IPv6 出站策略检测
             local v6_tag
             v6_tag=$(jq -r '.routing.rules[] | select((.ip // []) | index("::/0")) | .outboundTag' /usr/local/etc/xray/config.json 2>/dev/null | head -n1 || echo "")
             if [[ "$v6_tag" == "block" ]]; then
@@ -730,7 +809,6 @@ audit_node_status() {
                 echo -e "  代理 IPv6 出站策略: ${YELLOW}原生直连 (若访问 IPv6 目标将直接暴露 VPS IPv6)${NC}"
             fi
 
-            # DNS 锁定策略检测
             local dns_qs
             dns_qs=$(jq -r '.dns.queryStrategy // "默认"' /usr/local/etc/xray/config.json 2>/dev/null)
             if [[ "$dns_qs" == "UseIPv4" ]]; then
@@ -744,8 +822,9 @@ audit_node_status() {
             else
                 echo -e "  Geolocation 黑洞  : ${YELLOW}未配置${NC}"
             fi
-            if grep -q '"tag": "warp"' /usr/local/etc/xray/config.json 2>/dev/null; then
-                echo -e "  WARP 兜底出站     : ${BOLD}${GREEN}已集成 (国内推送/Play 商店兜底)${NC}"
+            warp_ep=$(jq -r '.outbounds[] | select(.tag=="warp") | .settings.peers[0].endpoint // empty' /usr/local/etc/xray/config.json 2>/dev/null || echo "")
+            if [[ -n "$warp_ep" ]]; then
+                echo -e "  WARP 兜底出站     : ${BOLD}${GREEN}已集成${NC} (Endpoint: ${warp_ep})"
             else
                 echo -e "  WARP 兜底出站     : ${YELLOW}未启用${NC}"
             fi
@@ -774,7 +853,6 @@ audit_node_status() {
     fi
 }
 
-# ── 8. 统一客户端订阅配置渲染引擎与链接查看 (菜单选项 [5]) ──────────────────
 render_client_configs() {
     local port="$1"
     local uuid="$2"
@@ -788,10 +866,13 @@ render_client_configs() {
     local show_ssh_meta="${10:-false}"
     local show_qr="${11:-false}"
 
-    local default_node_title="${NODE_FLAG} ${NODE_CITY} 落地"
+    local node_alias dialer_proxy
+    node_alias=$(state_get "node_alias" "${NODE_FLAG} ${NODE_CITY} 落地")
+    dialer_proxy=$(state_get "dialer_proxy_name" "机场-低延迟节点名称")
+
     local encoded_dir_tag encoded_rly_tag
-    encoded_dir_tag=$(url_encode "${NODE_FLAG} ${NODE_CITY}直连")
-    encoded_rly_tag=$(url_encode "${NODE_FLAG} ${NODE_CITY}中继落地")
+    encoded_dir_tag=$(url_encode "${node_alias} [直连]")
+    encoded_rly_tag=$(url_encode "${node_alias} [中继落地]")
 
     local cur_xv pqc_yaml_line="" pqc_uri_param="" track_desc=""
     cur_xv=$(get_installed_xray_ver)
@@ -813,6 +894,7 @@ render_client_configs() {
     echo -e "         ${BOLD}${GREEN}${header_title}${NC}"
     echo "=========================================================================="
     echo -e "  节点地理标识      : ${BOLD}${NODE_FLAG} ${NODE_COUNTRY} - ${NODE_CITY}${NC} (${NODE_ISP})"
+    echo -e "  节点展示名称      : ${BOLD}${node_alias}${NC}"
     echo -e "  公网 IP 地址      : ${BOLD}${CYAN}${SERVER_IP}${NC}"
     if [[ "$show_ssh_meta" == "true" ]]; then
         echo -e "  SSH 登录端口      : ${BOLD}${YELLOW}${TARGET_SSH_PORT}${NC} (运维用户: ${MAINT_USER} / 仅密钥登录)"
@@ -829,7 +911,7 @@ render_client_configs() {
     echo -e "  VLESS UUID        : ${BOLD}${uuid}${NC}"
     echo -e "  Client Fingerprint: ${BOLD}chrome${NC}"
     if [[ "$show_ssh_meta" == "true" ]]; then
-        echo -e "  全局快捷启动命令  : ${BOLD}${GREEN}nw${NC} 或 ${BOLD}${GREEN}nodewiz${NC} (支持 status / link / test / log / upgrade / update)"
+        echo -e "  全局快捷启动命令  : ${BOLD}${GREEN}nw${NC} / ${BOLD}${GREEN}nodewiz${NC} (status / link / domain / test / log / ban / patch / upgrade / update)"
         echo -e "  核心安全防线      : ${BOLD}UFW 白名单 / Fail2ban / Geolocation黑洞 / WARP兜底 / BBR / MPTCP封堵${NC}"
     fi
     echo "=========================================================================="
@@ -852,7 +934,7 @@ render_client_configs() {
     cat <<EOF
 proxies:
   # ================= 模式 1: 直连模式 =================
-  - name: "${default_node_title} [直连]"
+  - name: "${node_alias} [直连]"
     type: vless
     server: ${domain_dir}
     port: ${port}
@@ -868,7 +950,7 @@ proxies:
     client-fingerprint: chrome
 
   # ================= 模式 2: 链式中继落地模式 =================
-  - name: "${default_node_title} [中继落地]"
+  - name: "${node_alias} [中继落地]"
     type: vless
     server: ${domain_rly}
     port: ${port}
@@ -882,7 +964,7 @@ proxies:
       public-key: ${pub_key}
       short-id: ${short_id}${pqc_yaml_line}
     client-fingerprint: chrome
-    dialer-proxy: "机场-低延迟节点名称"   # <-- 替换为您已有中转/机场订阅中的节点名称
+    dialer-proxy: "${dialer_proxy}"
 EOF
 
     echo -e "\n${BOLD}${BLUE}【2. Sub-Store / Shadowrocket / 通用一键导入链接】${NC}"
@@ -940,9 +1022,9 @@ view_client_configs() {
         if command -v qrencode >/dev/null 2>&1 && [[ "$qr_flag" != "true" ]]; then
             read -rp "提取完成。输入 q 显示终端二维码，或直接回车返回主菜单: " qr_opt
             if [[ "$qr_opt" =~ ^[Qq]$ ]]; then
-                local encoded_dir_tag
-                encoded_dir_tag=$(url_encode "${NODE_FLAG} ${NODE_CITY}直连")
-                local pqc_p=""
+                local node_alias encoded_dir_tag pqc_p=""
+                node_alias=$(state_get "node_alias" "${NODE_FLAG} ${NODE_CITY} 落地")
+                encoded_dir_tag=$(url_encode "${node_alias} [直连]")
                 is_xray_pqc_enforced && pqc_p="&support-x25519mlkem768=true"
                 local qr_uri="vless://${uuid}@${domain_dir}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${sni}&fp=chrome&pbk=${pub_key}&sid=${short_id}${pqc_p}&type=tcp&headerType=none#${encoded_dir_tag}"
                 echo -e "\n${BOLD}${BLUE}【手机客户端扫码导入二维码 (直连模式)】${NC}"
@@ -955,13 +1037,688 @@ view_client_configs() {
     fi
 }
 
-# ── 9. IPv6 专属出站治理管理子菜单 (菜单选项 [6]) ─────────────────────────────
+# 节点域名、展示别名与 Clash 中继节点名持久化配置 (nw domain，方便老机器一键补录)
+manage_node_profile() {
+    local call_mode="${1:-menu}"
+    print_banner
+    echo -e "${BOLD}${CYAN}🏷️【节点域名与客户端展示信息管理 (持久化至 state.json)】${NC}\n"
+
+    local cur_dir cur_rly cur_alias cur_dialer
+    cur_dir=$(state_get "domain_dir" "$SERVER_IP")
+    cur_rly=$(state_get "domain_rly" "$cur_dir")
+    cur_alias=$(state_get "node_alias" "${NODE_FLAG} ${NODE_CITY} 落地")
+    cur_dialer=$(state_get "dialer_proxy_name" "机场-低延迟节点名称")
+
+    echo -e "当前已保存配置:"
+    echo -e "  * 直连域名/IP     : ${BOLD}${CYAN}${cur_dir}${NC}"
+    echo -e "  * 中继域名/IP     : ${BOLD}${CYAN}${cur_rly}${NC}"
+    echo -e "  * 节点展示别名    : ${BOLD}${GREEN}${cur_alias}${NC}"
+    echo -e "  * Clash 中继代理名: ${BOLD}${YELLOW}${cur_dialer}${NC}\n"
+
+    read -rp "请输入【直连域名或 IP】 (直接回车保持 ${cur_dir}): " in_dir
+    local new_dir="${in_dir:-$cur_dir}"
+    new_dir=$(printf '%s' "$new_dir" | tr -d '[:space:]')
+
+    local def_rly="$cur_rly"
+    [[ -n "$in_dir" ]] && def_rly="$new_dir"
+    read -rp "请输入【中继域名或 IP】 (直接回车保持 ${def_rly}): " in_rly
+    local new_rly="${in_rly:-$def_rly}"
+    new_rly=$(printf '%s' "$new_rly" | tr -d '[:space:]')
+
+    read -rp "请输入【节点展示别名】 (直接回车保持 ${cur_alias}): " in_alias
+    local new_alias="${in_alias:-$cur_alias}"
+
+    read -rp "请输入【Clash dialer-proxy 预设中继名】 (直接回车保持 ${cur_dialer}): " in_dialer
+    local new_dialer="${in_dialer:-$cur_dialer}"
+
+    state_set "domain_dir" "$new_dir"
+    state_set "domain_rly" "$new_rly"
+    state_set "node_alias" "$new_alias"
+    state_set "dialer_proxy_name" "$new_dialer"
+
+    echo ""
+    msg_ok "节点域名与展示信息已持久化保存！后续执行 ${BOLD}nw link${NC} 将自动套用最新配置。"
+    if [[ "$call_mode" != "cli" ]]; then
+        read -rp "按回车键返回..." _
+    fi
+}
+
+# ── 4. 基础依赖、SSH 加固、UFW/Fail2ban、内核调优与老机零断连基座热补丁 ────────
+install_dependencies() {
+    msg_step "【Step 1/7】更新软件源并安装基础运行工具链"
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq curl wget jq unzip openssl iproute2 python3 ca-certificates \
+        ufw fail2ban python3-systemd procps dnsutils sudo logrotate unattended-upgrades >/dev/null 2>&1 || \
+    apt-get install -y -qq curl wget jq unzip openssl iproute2 python3 ca-certificates \
+        ufw fail2ban procps dnsutils sudo logrotate unattended-upgrades >/dev/null 2>&1
+    apt-get install -y -qq qrencode >/dev/null 2>&1 || true
+
+    cat <<'EOF' > /etc/apt/apt.conf.d/20auto-upgrades
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+    systemctl enable unattended-upgrades >/dev/null 2>&1 || true
+    msg_ok "基础运行环境与无人值守安全更新就绪"
+}
+
+setup_user_and_ssh() {
+    msg_step "【Step 2/7】配置专用运维用户、免密 sudo 与 SSH 端口安全迁移"
+
+    local existing_sudoers=($(detect_existing_sudoers))
+    local chosen_user=""
+
+    if [[ ${#existing_sudoers[@]} -gt 0 ]]; then
+        echo -e "\n${BOLD}${CYAN}检测到系统中已存在具备 sudo 权限的非 root 用户:${NC} ${BOLD}${GREEN}${existing_sudoers[*]}${NC}"
+        echo -e "  ${BOLD}[1]${NC} ${GREEN}直接复用已有用户 (推荐，直接为其配置密钥链，避免产生多余用户)${NC}"
+        echo -e "  ${BOLD}[2]${NC} 新建专用运维用户"
+        read -rp "请选择 [1-2] (默认 1): " user_choice
+        user_choice=${user_choice:-1}
+
+        if [[ "$user_choice" == "1" ]]; then
+            if [[ ${#existing_sudoers[@]} -eq 1 ]]; then
+                chosen_user="${existing_sudoers[0]}"
+                msg_ok "已选定复用已有用户: ${BOLD}${GREEN}${chosen_user}${NC}"
+            else
+                echo "请选择要复用的具体用户:"
+                local u_idx=1
+                for u in "${existing_sudoers[@]}"; do
+                    echo "  [$u_idx] $u"
+                    u_idx=$((u_idx + 1))
+                done
+                read -rp "请输入编号 [1-${#existing_sudoers[@]}] (默认 1): " pick_u
+                pick_u=${pick_u:-1}
+                if ! [[ "$pick_u" =~ ^[0-9]+$ ]] || (( pick_u < 1 || pick_u > ${#existing_sudoers[@]} )); then
+                    msg_warn "编号超出范围，自动选定第 1 个用户。"
+                    pick_u=1
+                fi
+                local sel_idx=$((pick_u - 1))
+                chosen_user="${existing_sudoers[$sel_idx]}"
+                msg_ok "已选定复用已有用户: ${BOLD}${GREEN}${chosen_user}${NC}"
+            fi
+        fi
+    fi
+
+    if [[ -z "$chosen_user" ]]; then
+        echo ""
+        while true; do
+            read -rp "请输入新运维用户名 [默认: ${DEFAULT_SAFE_USER}]: " input_user
+            chosen_user=${input_user:-$DEFAULT_SAFE_USER}
+            if [[ "$chosen_user" == "root" ]] || ! [[ "$chosen_user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+                msg_warn "用户名 '${chosen_user}' 不合法 (须为小写字母/下划线开头，仅含小写字母/数字/_/-，且不能为 root)，请重新输入。"
+                continue
+            fi
+            break
+        done
+
+        if ! id -u "$chosen_user" >/dev/null 2>&1; then
+            msg_info "正在创建专用运维用户: ${chosen_user} ..."
+            useradd -m -s /bin/bash "$chosen_user"
+        fi
+        usermod -aG sudo "$chosen_user" >/dev/null 2>&1 || true
+        msg_ok "用户 ${chosen_user} 创建就绪"
+    fi
+
+    MAINT_USER="$chosen_user"
+
+    init_tmp_dir
+    local tmp_sudoers="${NW_TMP_DIR}/99-${MAINT_USER}"
+    printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$MAINT_USER" > "$tmp_sudoers"
+    chmod 0440 "$tmp_sudoers"
+    if command -v visudo >/dev/null 2>&1; then
+        if visudo -cf "$tmp_sudoers" >/dev/null 2>&1; then
+            mv -f "$tmp_sudoers" "/etc/sudoers.d/99-${MAINT_USER}"
+            chmod 0440 "/etc/sudoers.d/99-${MAINT_USER}"
+        else
+            rm -f "$tmp_sudoers"
+            msg_err "sudoers 语法校验未通过，跳过写入 /etc/sudoers.d/99-${MAINT_USER}！"
+        fi
+    else
+        mv -f "$tmp_sudoers" "/etc/sudoers.d/99-${MAINT_USER}"
+        chmod 0440 "/etc/sudoers.d/99-${MAINT_USER}"
+    fi
+
+    local user_home
+    user_home=$(getent passwd "$MAINT_USER" | cut -d: -f6)
+    [[ -z "$user_home" ]] && user_home="/home/${MAINT_USER}"
+    local user_ssh_dir="${user_home}/.ssh"
+    mkdir -p "$user_ssh_dir" /root/.ssh
+    chmod 700 "$user_ssh_dir" /root/.ssh
+    touch "${user_ssh_dir}/authorized_keys"
+
+    local existing_valid_keys="" existing_key_count=0 default_key_mode="1"
+    if [[ -s "${user_ssh_dir}/authorized_keys" ]]; then
+        existing_valid_keys=$(validate_ssh_pubkey "$(cat "${user_ssh_dir}/authorized_keys")" || true)
+        if [[ -n "$existing_valid_keys" ]]; then
+            existing_key_count=$(printf '%s\n' "$existing_valid_keys" | wc -l | tr -d '[:space:]')
+            default_key_mode="0"
+        fi
+    fi
+
+    echo ""
+    msg_info "正在配置 ${MAINT_USER} 的 SSH Authorized Keys 认证密钥..."
+    echo -e "请选择 SSH 身份认证密钥配置方式："
+    if [[ "$existing_key_count" -gt 0 ]]; then
+        echo -e "  ${BOLD}[0]${NC} ${GREEN}✅ 保持现有公钥不变 (当前已检测到 ${existing_key_count} 条有效公钥，默认)${NC}"
+    fi
+    echo -e "  ${BOLD}[1]${NC} ${GREEN}🚀 在线同步 Termius 专属密钥链 (通过 sshid.io 动态拉取公钥)${NC}"
+    echo -e "  ${BOLD}[2]${NC} ${CYAN}🔑 现场为本节点生成全新独立 ED25519 密钥对 (即时输出私钥供本地保存)${NC}"
+    echo -e "  ${BOLD}[3]${NC} ✍️ 手动粘贴公钥字符串"
+    read -rp "请选择 [${default_key_mode}-3] (默认 ${default_key_mode}): " key_mode_choice
+    key_mode_choice=${key_mode_choice:-$default_key_mode}
+
+    case "$key_mode_choice" in
+        0)
+            if [[ "$existing_key_count" -gt 0 ]]; then
+                msg_ok "保持 ${MAINT_USER} 现有的 ${existing_key_count} 条有效 SSH 公钥不变"
+            else
+                msg_warn "未检测到有效现有公钥，稍后将触发应急密钥保护。"
+            fi
+            ;;
+        2)
+            msg_info "正在生成全新高安全 ED25519 密钥对..."
+            local tmp_key="${NW_TMP_DIR}/nodewizard_ed25519_${MAINT_USER}"
+            rm -f "${tmp_key}" "${tmp_key}.pub"
+            ssh-keygen -t ed25519 -N "" -f "$tmp_key" -C "${MAINT_USER}@${SERVER_IP}-$(date +%Y%m%d)" >/dev/null 2>&1
+            cat "${tmp_key}.pub" >> "${user_ssh_dir}/authorized_keys"
+
+            echo ""
+            echo "=========================================================================="
+            echo -e "  ${BOLD}${YELLOW}⚠️  【重要凭证】新节点专属 ED25519 私钥已生成，请立即完整复制保存！${NC}"
+            echo -e "  ${RED}关闭或断开此窗口后，服务器将不再保存此私钥！请直接导入 Termius 或本地私钥文件。${NC}"
+            echo "=========================================================================="
+            echo -e "${CYAN}${BOLD}"
+            cat "$tmp_key"
+            echo -e "${NC}"
+            echo "=========================================================================="
+            read -rp "请确认已将上述私钥完整复制并妥善保存好，按回车键继续后续加固流程..." _
+
+            shred -u "$tmp_key" 2>/dev/null || rm -f "$tmp_key"
+            rm -f "${tmp_key}.pub"
+            msg_ok "新节点专属 ED25519 密钥对配置就绪 (私钥已安全擦除)"
+            ;;
+        3)
+            echo ""
+            local attempt=0 pasted_key="" valid_pasted=""
+            while (( attempt < 3 )); do
+                read -rp "请粘贴您的公钥内容 (形如 ssh-ed25519 AAAA... 或 ssh-rsa AAAA...，直接回车跳过): " pasted_key
+                [[ -z "$pasted_key" ]] && break
+                if valid_pasted=$(validate_ssh_pubkey "$pasted_key"); then
+                    printf '%s\n' "$valid_pasted" >> "${user_ssh_dir}/authorized_keys"
+                    msg_ok "自定义公钥已通过格式校验并追加"
+                    break
+                else
+                    attempt=$((attempt + 1))
+                    msg_warn "输入的公钥格式无效 (请确保是完整公钥而非私钥或截断文本，剩余重试次数: $((3 - attempt)))"
+                fi
+            done
+            ;;
+        *)
+            echo ""
+            msg_info "Termius 用户公钥在线同步服务 (由 sshid.io 提供)"
+            local sshid_username=""
+            read -rp "请输入您的 Termius / sshid 用户名 (直接回车跳过): " sshid_username
+            if [[ -n "$sshid_username" ]]; then
+                msg_info "正在向 https://sshid.io/${sshid_username} 在线同步最新公钥链..."
+                local fetched_keys="" valid_fetched=""
+                fetched_keys=$(curl -fsSL --max-time 8 "https://sshid.io/${sshid_username}" 2>/dev/null || curl -fsSL --max-time 8 "https://sshid.io/${sshid_username}/ED25519" 2>/dev/null || echo "")
+
+                if [[ -n "$fetched_keys" ]] && valid_fetched=$(validate_ssh_pubkey "$fetched_keys"); then
+                    printf '%s\n' "$valid_fetched" >> "${user_ssh_dir}/authorized_keys"
+                    local fetched_cnt
+                    fetched_cnt=$(printf '%s\n' "$valid_fetched" | wc -l | tr -d '[:space:]')
+                    msg_ok "成功从 sshid.io/@${sshid_username} 同步并校验通过 ${fetched_cnt} 条 SSH 公钥！"
+                else
+                    msg_warn "未能从 https://sshid.io/${sshid_username} 拉取到有效公钥，请核实用户名或网络连接。"
+                fi
+            fi
+            ;;
+    esac
+
+    echo ""
+    read -rp "是否需要追加一条自定义备用公钥作为双保险？[y/N] (默认 N): " add_backup_key
+    if [[ "$add_backup_key" =~ ^[Yy]$ ]]; then
+        read -rp "请粘贴备用公钥: " extra_key
+        local valid_extra=""
+        if [[ -n "$extra_key" ]] && valid_extra=$(validate_ssh_pubkey "$extra_key"); then
+            printf '%s\n' "$valid_extra" >> "${user_ssh_dir}/authorized_keys"
+            msg_ok "备用公钥已通过格式校验并追加"
+        elif [[ -n "$extra_key" ]]; then
+            msg_warn "备用公钥格式无效，已忽略以免破坏 authorized_keys。"
+        fi
+    fi
+
+    local final_valid_keys=""
+    if [[ -s "${user_ssh_dir}/authorized_keys" ]]; then
+        final_valid_keys=$(validate_ssh_pubkey "$(cat "${user_ssh_dir}/authorized_keys")" || true)
+    fi
+
+    if [[ -z "$final_valid_keys" ]]; then
+        echo ""
+        msg_warn "检测到当前未配置任何有效的 SSH 公钥！为防止关闭密码登录后失联，现为您自动生成紧急恢复 ED25519 密钥对..."
+        local emergency_key="${NW_TMP_DIR}/nodewizard_emergency_${MAINT_USER}"
+        rm -f "${emergency_key}" "${emergency_key}.pub"
+        ssh-keygen -t ed25519 -N "" -f "$emergency_key" -C "emergency-${MAINT_USER}@${SERVER_IP}" >/dev/null 2>&1
+        final_valid_keys=$(cat "${emergency_key}.pub")
+
+        echo "=========================================================================="
+        echo -e "  ${BOLD}${RED}⚠️  【紧急恢复私钥】请务必立即复制并保存以下私钥，否则您将无法登录服务器！${NC}"
+        echo "=========================================================================="
+        echo -e "${YELLOW}${BOLD}"
+        cat "$emergency_key"
+        echo -e "${NC}"
+        echo "=========================================================================="
+        read -rp "确认已复制此紧急私钥后，按回车键继续..." _
+        shred -u "$emergency_key" 2>/dev/null || rm -f "$emergency_key"
+        rm -f "${emergency_key}.pub"
+        msg_ok "紧急 ED25519 公钥已注入"
+    fi
+
+    printf '%s\n' "$final_valid_keys" | sort -u > "${user_ssh_dir}/authorized_keys"
+    chmod 600 "${user_ssh_dir}/authorized_keys"
+    chown -R "${MAINT_USER}:${MAINT_USER}" "$user_ssh_dir"
+
+    touch /root/.ssh/authorized_keys
+    cat "${user_ssh_dir}/authorized_keys" >> /root/.ssh/authorized_keys
+    sort -u /root/.ssh/authorized_keys -o /root/.ssh/authorized_keys
+    chmod 600 /root/.ssh/authorized_keys
+    msg_ok "公钥凭据链注入完毕 (已校验并安全合并至 ${MAINT_USER} 与 root)"
+
+    if systemctl is-active ssh.socket >/dev/null 2>&1 || systemctl is-enabled ssh.socket >/dev/null 2>&1; then
+        systemctl disable --now ssh.socket >/dev/null 2>&1 || true
+        systemctl enable --now ssh.service >/dev/null 2>&1 || true
+    fi
+
+    OLD_SSH_PORT=$(get_current_ssh_port)
+    local need_change_port=false
+
+    echo ""
+    if [[ "$OLD_SSH_PORT" -gt 30000 && "$OLD_SSH_PORT" -le 65535 ]]; then
+        echo -e "${BOLD}${GREEN}[ OK ] 检测到当前 SSH 监听端口为: ${OLD_SSH_PORT} [已是安全高位端口 (>30000)]${NC}"
+        read -rp "是否保持现有端口 (${OLD_SSH_PORT})？[Y/n] (默认 Y，不改动避免 Termius 标签失效): " keep_port_choice
+        keep_port_choice=${keep_port_choice:-Y}
+        if [[ ! "$keep_port_choice" =~ ^[Yy]$ ]]; then
+            need_change_port=true
+        else
+            TARGET_SSH_PORT=$OLD_SSH_PORT
+            msg_ok "保持当前安全 SSH 端口: ${TARGET_SSH_PORT}"
+        fi
+    else
+        echo -e "${BOLD}${YELLOW}[WARN] 检测到当前 SSH 监听端口为: ${OLD_SSH_PORT} [非安全高位端口 (<=30000)，易遭扫描爆破]${NC}"
+        need_change_port=true
+    fi
+
+    if [[ "$need_change_port" == "true" ]]; then
+        local recommended_port
+        recommended_port=$(get_random_high_port)
+        echo -e "系统已为您计算推荐可用随机高位安全端口: ${BOLD}${GREEN}${recommended_port}${NC}"
+        read -rp "请输入新 SSH 端口 [直接回车默认使用随机高位 ${recommended_port}，或输入自定义端口]: " input_ssh_port
+        TARGET_SSH_PORT=${input_ssh_port:-$recommended_port}
+
+        if ! [[ "$TARGET_SSH_PORT" =~ ^[0-9]+$ ]] || [[ "$TARGET_SSH_PORT" -lt 1024 ]] || [[ "$TARGET_SSH_PORT" -gt 65535 ]]; then
+            msg_warn "输入端口不合法，自动回退采用推荐端口: ${recommended_port}"
+            TARGET_SSH_PORT=$recommended_port
+        fi
+    fi
+
+    msg_info "应用高安全级别 SSH 策略 (端口: ${TARGET_SSH_PORT}, 仅密钥登录, 禁用密码与 Root)..."
+    local ssh_conf="/etc/ssh/sshd_config"
+    local ssh_dropin_dir="/etc/ssh/sshd_config.d"
+    local ssh_dropin="${ssh_dropin_dir}/00-nodewizard.conf"
+    local ssh_bak="${ssh_conf}.bak_$(date +%Y%m%d%H%M%S)"
+    cp "$ssh_conf" "$ssh_bak"
+    chmod 600 "$ssh_bak" 2>/dev/null || true
+
+    mkdir -p "$ssh_dropin_dir"
+    cat <<EOF > "$ssh_dropin"
+# Managed by NodeWizard (${NW_VERSION})
+Port ${TARGET_SSH_PORT}
+PermitRootLogin no
+PasswordAuthentication no
+PubkeyAuthentication yes
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+EOF
+    chmod 644 "$ssh_dropin"
+
+    if ! grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "$ssh_conf" 2>/dev/null; then
+        local tmp_sshd="${NW_TMP_DIR}/sshd_config.tmp"
+        { echo "Include /etc/ssh/sshd_config.d/*.conf"; cat "$ssh_conf"; } > "$tmp_sshd"
+        cat "$tmp_sshd" > "$ssh_conf"
+    fi
+
+    sed -i -E "s/^[# ]*Port[[:space:]]+[0-9]+/Port ${TARGET_SSH_PORT}/" "$ssh_conf"
+    sed -i -E 's/^[# ]*PermitRootLogin[[:space:]]+.*/PermitRootLogin no/' "$ssh_conf"
+    sed -i -E 's/^[# ]*PasswordAuthentication[[:space:]]+.*/PasswordAuthentication no/' "$ssh_conf"
+    sed -i -E 's/^[# ]*PubkeyAuthentication[[:space:]]+.*/PubkeyAuthentication yes/' "$ssh_conf"
+    sed -i -E 's/^[# ]*KbdInteractiveAuthentication[[:space:]]+.*/KbdInteractiveAuthentication no/' "$ssh_conf"
+
+    for subconf in "${ssh_dropin_dir}"/*.conf; do
+        [[ -f "$subconf" && "$subconf" != "$ssh_dropin" ]] || continue
+        sed -i -E 's/^[[:space:]]*PasswordAuthentication[[:space:]]+yes/PasswordAuthentication no/I' "$subconf"
+        sed -i -E 's/^[[:space:]]*PermitRootLogin[[:space:]]+.*/PermitRootLogin no/I' "$subconf"
+        sed -i -E 's/^[[:space:]]*KbdInteractiveAuthentication[[:space:]]+yes/KbdInteractiveAuthentication no/I' "$subconf"
+        sed -i -E 's/^[[:space:]]*ChallengeResponseAuthentication[[:space:]]+yes/ChallengeResponseAuthentication no/I' "$subconf"
+        sed -i -E 's/^[[:space:]]*Port[[:space:]]+[0-9]+/# Port overridden by 00-nodewizard.conf/I' "$subconf"
+    done
+
+    if command -v ufw >/dev/null 2>&1; then
+        ufw allow "${TARGET_SSH_PORT}/tcp" comment 'SSH Port' >/dev/null 2>&1 || true
+    fi
+
+    if sshd -t 2>/dev/null; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null
+        msg_ok "SSH 服务已在端口生效: ${BOLD}${GREEN}${TARGET_SSH_PORT}${NC} (运维用户: ${MAINT_USER})"
+    else
+        cp -f "$ssh_bak" "$ssh_conf"
+        rm -f "$ssh_dropin"
+        msg_err "sshd 配置校验未通过！已自动回滚原有配置 (${ssh_bak})，请检查 ${ssh_conf}。"
+    fi
+}
+
+setup_firewall_and_security() {
+    local include_proxy_port="${1:-true}"
+    msg_step "【Step 3/7】配置 UFW 极简白名单防火墙与 Fail2ban 自动防御"
+
+    if [[ -n "${OLD_SSH_PORT:-}" && "$OLD_SSH_PORT" != "$TARGET_SSH_PORT" ]]; then
+        msg_info "检测到 SSH 端口由 ${OLD_SSH_PORT} 变更为 ${TARGET_SSH_PORT}，正在清理 UFW 中旧端口规则..."
+        ufw delete allow "${OLD_SSH_PORT}/tcp" >/dev/null 2>&1 || true
+    fi
+
+    local proxy_port
+    proxy_port=$(state_get "xray_port" "443")
+    if [[ -f /usr/local/etc/xray/config.json ]] && command -v jq >/dev/null 2>&1; then
+        local cfg_p
+        cfg_p=$(jq -r '.inbounds[0].port // empty' /usr/local/etc/xray/config.json 2>/dev/null || echo "")
+        [[ "$cfg_p" =~ ^[0-9]+$ ]] && proxy_port="$cfg_p"
+    fi
+
+    ufw default deny incoming >/dev/null 2>&1
+    ufw default allow outgoing >/dev/null 2>&1
+    ufw allow "${TARGET_SSH_PORT}/tcp" comment 'SSH Port' >/dev/null 2>&1
+    if [[ "$include_proxy_port" == "true" || -f /usr/local/etc/xray/config.json ]]; then
+        msg_info "配置 UFW 极简入站白名单 (默认阻断，精准放行: ${TARGET_SSH_PORT}/tcp, ${proxy_port}/tcp)..."
+        ufw allow "${proxy_port}/tcp" comment 'Xray Reality Port' >/dev/null 2>&1
+    else
+        msg_info "配置 UFW 极简入站白名单 (默认阻断，精准放行: ${TARGET_SSH_PORT}/tcp)..."
+    fi
+    ufw --force enable >/dev/null 2>&1
+    msg_ok "UFW 防火墙启用就绪"
+
+    local f2b_banaction="ufw"
+    if ! command -v ufw >/dev/null 2>&1; then
+        if command -v nft >/dev/null 2>&1; then
+            f2b_banaction="nftables-multiport"
+        else
+            f2b_banaction="iptables-multiport"
+        fi
+    fi
+
+    msg_info "配置 Fail2ban 联动防御 (监控端口: ${TARGET_SSH_PORT}, 动作: ${f2b_banaction}, 3 次失败封禁 24 小时)..."
+    cat <<EOF > /etc/fail2ban/jail.local
+[DEFAULT]
+bantime   = 86400
+findtime  = 600
+maxretry  = 3
+backend   = systemd
+banaction = ${f2b_banaction}
+
+[sshd]
+enabled   = true
+port      = ${TARGET_SSH_PORT}
+logpath   = %(sshd_log)s
+EOF
+    systemctl enable fail2ban >/dev/null 2>&1 || true
+    systemctl restart fail2ban >/dev/null 2>&1 || true
+    if systemctl is-active --quiet fail2ban; then
+        msg_ok "Fail2ban 暴力破解守护已激活 (backend=systemd / banaction=${f2b_banaction})"
+    else
+        msg_warn "Fail2ban 启动失败！请执行 journalctl -u fail2ban -n 15 排查 (常见原因为缺少 python3-systemd)。"
+    fi
+}
+
+setup_system_base_and_tcpfit() {
+    msg_step "【Step 4/7】配置系统 BBR 原生保底、DNS、Swap、日志限额并预装 tcpfit"
+
+    ensure_hosts_entry "true"
+
+    local total_swap_kb
+    total_swap_kb=$(grep SwapTotal /proc/meminfo | awk '{print $2}')
+    if [[ "$total_swap_kb" -lt 524288 ]]; then
+        msg_info "正在创建 1GB /swapfile 虚拟内存防小内存 OOM..."
+        local root_fstype
+        root_fstype=$(stat -f -c %T / 2>/dev/null || echo "")
+        if [[ "$root_fstype" == "btrfs" ]]; then
+            truncate -s 0 /swapfile 2>/dev/null || true
+            chattr +C /swapfile 2>/dev/null || true
+            dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none
+        else
+            fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none
+        fi
+        chmod 600 /swapfile
+        if mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile >/dev/null 2>&1; then
+            if ! grep -q '^/swapfile[[:space:]]' /etc/fstab; then
+                echo '/swapfile none swap sw 0 0' >> /etc/fstab
+            fi
+            msg_ok "1GB Swapfile 创建并激活成功"
+        else
+            rm -f /swapfile 2>/dev/null || true
+            msg_warn "当前环境不支持挂载 /swapfile (可能为 LXC/OpenVZ 容器或权限受限)，已清理临时文件并安全跳过。"
+        fi
+    else
+        msg_ok "系统已有足够 Swap (${total_swap_kb} kB)"
+    fi
+
+    msg_info "启用内核原生 BBR + FQ 拥塞控制基线、网络防泛洪加固并锁定禁用 MPTCP..."
+    modprobe tcp_bbr 2>/dev/null || true
+    modprobe sch_fq 2>/dev/null || true
+    cat <<EOF > /etc/sysctl.d/99-bbr-baseline.conf
+vm.swappiness = 10
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+fs.file-max = 1048576
+net.core.somaxconn = 65535
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_syncookies = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.mptcp.enabled = 0
+EOF
+    sysctl --system >/dev/null 2>&1 || true
+    msg_ok "内核原生 BBR + FQ 基础调优与 MPTCP 漏洞封堵已生效"
+
+    if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+        msg_info "检测到 systemd-resolved 活跃，配置系统 DNS 至 Google/Cloudflare (8.8.8.8 / 8.8.4.4)..."
+        mkdir -p /etc/systemd/resolved.conf.d
+        cat <<EOF > /etc/systemd/resolved.conf.d/dns.conf
+[Resolve]
+DNS=8.8.8.8 8.8.4.4
+FallbackDNS=1.1.1.1 1.0.0.1
+EOF
+        systemctl restart systemd-resolved >/dev/null 2>&1 || true
+        msg_ok "systemd-resolved 上游 DNS 配置已生效"
+    else
+        local cur_ns
+        cur_ns=$(grep -E '^nameserver ' /etc/resolv.conf 2>/dev/null | awk '{print $2}' | tr '\n' ' ' || echo "未知")
+        msg_info "当前系统未启用 systemd-resolved (沿用 /etc/resolv.conf: ${cur_ns})；Xray 代理流量仍独立走加密 DoH。"
+    fi
+
+    mkdir -p /etc/systemd/journald.conf.d
+    cat <<EOF > /etc/systemd/journald.conf.d/size-limit.conf
+[Journal]
+SystemMaxUse=100M
+RuntimeMaxUse=50M
+EOF
+    systemctl restart systemd-journald >/dev/null 2>&1 || true
+    msg_ok "systemd-journald 日志硬顶配额 (100MB) 生效"
+
+    msg_info "预装社区专业调优工具 tcpfit 至 /usr/local/bin/tcpfit ..."
+    if curl -fsSL --max-time 10 https://raw.githubusercontent.com/Kylin010/tcpfit/main/tcpfit.sh -o /usr/local/bin/tcpfit 2>/dev/null; then
+        chmod +x /usr/local/bin/tcpfit 2>/dev/null || true
+        msg_ok "tcpfit 预装完毕 (可随时在终端输入 ${BOLD}tcpfit${NC} 运行)"
+    else
+        msg_warn "tcpfit 下载超时，已跳过 (不影响主体部署，后续可通过 nw upgrade 补装)。"
+    fi
+}
+
+# 老 VPS 零断连系统基座热补丁引擎 (幂等、无交互、绝对不改 SSH 端口/用户/公钥)
+apply_base_patches() {
+    local call_mode="${1:-inline}"
+    if [[ "$call_mode" != "inline" ]]; then
+        print_banner
+        msg_step "【系统基座热补丁】正在为老节点同步最新安全基线 (零 SSH 断连风险)..."
+    else
+        msg_info "正在同步老节点系统基座热补丁 (自动安全更新 / Fail2ban / 内核防泛洪 / 旧备份权限)..."
+    fi
+
+    local patched_items=()
+
+    # 1. /etc/hosts 本机映射校验
+    ensure_hosts_entry "false"
+
+    # 2. 激活 unattended-upgrades 无人值守安全更新
+    if dpkg -s unattended-upgrades >/dev/null 2>&1; then
+        if [[ ! -f /etc/apt/apt.conf.d/20auto-upgrades ]] || ! grep -q 'Unattended-Upgrade "1"' /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null; then
+            cat <<'EOF' > /etc/apt/apt.conf.d/20auto-upgrades
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+            systemctl enable unattended-upgrades >/dev/null 2>&1 || true
+            patched_items+=("激活 unattended-upgrades")
+        fi
+    fi
+
+    # 3. 内核防泛洪/防重定向 + MPTCP 封堵增量补全 (保留已有调优项)
+    local bbr_conf="/etc/sysctl.d/99-bbr-baseline.conf"
+    touch "$bbr_conf"
+    local sysctl_changed=false
+    local kv k
+    for kv in \
+        "net.ipv4.tcp_syncookies = 1" \
+        "net.ipv4.conf.all.accept_redirects = 0" \
+        "net.ipv4.conf.default.accept_redirects = 0" \
+        "net.mptcp.enabled = 0"; do
+        k="${kv%% *}"
+        if ! grep -qE "^[[:space:]]*${k//./\\.}[[:space:]]*=" "$bbr_conf" 2>/dev/null; then
+            echo "$kv" >> "$bbr_conf"
+            sysctl_changed=true
+        fi
+    done
+    if [[ "$sysctl_changed" == "true" ]]; then
+        sysctl --system >/dev/null 2>&1 || true
+        patched_items+=("内核防泛洪/MPTCP sysctl 补全")
+    fi
+
+    # 4. 修复老节点 Fail2ban 缺失 banaction=ufw 或 python3-systemd 导致的静默失效
+    if command -v fail2ban-server >/dev/null 2>&1 && [[ -f /etc/fail2ban/jail.local ]]; then
+        local f2b_changed=false
+        if ! grep -qE '^[[:space:]]*banaction[[:space:]]*=' /etc/fail2ban/jail.local 2>/dev/null; then
+            local f2b_act="ufw"
+            if ! (command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qw "active"); then
+                if command -v nft >/dev/null 2>&1; then
+                    f2b_act="nftables-multiport"
+                else
+                    f2b_act="iptables-multiport"
+                fi
+            fi
+            sed -i "/^\[DEFAULT\]/a banaction = ${f2b_act}" /etc/fail2ban/jail.local 2>/dev/null || true
+            f2b_changed=true
+        fi
+        if [[ "$f2b_changed" == "true" ]] || ! systemctl is-active --quiet fail2ban 2>/dev/null; then
+            systemctl enable fail2ban >/dev/null 2>&1 || true
+            systemctl restart fail2ban >/dev/null 2>&1 || true
+            if systemctl is-active --quiet fail2ban 2>/dev/null; then
+                patched_items+=("Fail2ban banaction 联动修复并激活")
+            else
+                msg_warn "Fail2ban 重启后仍未激活，请检查 journalctl -u fail2ban -n 10"
+            fi
+        fi
+    fi
+
+    # 5. 安全收敛老节点遗留的历史 Xray 配置备份权限 (0640) 并仅保留最近 5 份
+    if ls /usr/local/etc/xray/config.json.bak_* >/dev/null 2>&1; then
+        local baks_fixed=false
+        local bf
+        for bf in /usr/local/etc/xray/config.json.bak_*; do
+            [[ -f "$bf" ]] || continue
+            local bperm
+            bperm=$(stat -c '%a' "$bf" 2>/dev/null || echo "644")
+            if [[ "$bperm" != "640" && "$bperm" != "600" ]]; then
+                chown root:xray "$bf" 2>/dev/null || true
+                chmod 640 "$bf" 2>/dev/null || true
+                baks_fixed=true
+            fi
+        done
+        local old_bak_count
+        old_bak_count=$(ls -1t /usr/local/etc/xray/config.json.bak_* 2>/dev/null | tail -n +6 | wc -l | tr -d '[:space:]')
+        if [[ "${old_bak_count:-0}" -gt 0 ]]; then
+            ls -1t /usr/local/etc/xray/config.json.bak_* 2>/dev/null | tail -n +6 | xargs -r rm -f 2>/dev/null || true
+            baks_fixed=true
+        fi
+        [[ "$baks_fixed" == "true" ]] && patched_items+=("历史配置备份权限收敛(0640)与清理")
+    fi
+
+    # 6. 若当前 SSH 已处于加固状态但尚未落盘 00-nodewizard.conf，按当前生效端口无损补写兜底
+    if [[ -d /etc/ssh/sshd_config.d && ! -f /etc/ssh/sshd_config.d/00-nodewizard.conf ]]; then
+        local eff_root eff_pwd eff_port
+        eff_root=$(get_effective_sshd_opt "permitrootlogin")
+        eff_pwd=$(get_effective_sshd_opt "passwordauthentication")
+        eff_port=$(get_current_ssh_port)
+        if [[ "$eff_root" == "no" && "$eff_pwd" == "no" && "$eff_port" =~ ^[0-9]+$ ]]; then
+            cat <<EOF > /etc/ssh/sshd_config.d/00-nodewizard.conf
+# Managed by NodeWizard (${NW_VERSION}) - synced without changing port/keys
+Port ${eff_port}
+PermitRootLogin no
+PasswordAuthentication no
+PubkeyAuthentication yes
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+EOF
+            chmod 644 /etc/ssh/sshd_config.d/00-nodewizard.conf
+            if sshd -t 2>/dev/null; then
+                patched_items+=("SSH 00-nodewizard.conf 同端口兜底同步")
+            else
+                rm -f /etc/ssh/sshd_config.d/00-nodewizard.conf
+            fi
+        fi
+    fi
+
+    # 7. 自动回填缺失的 state.json 基线字段 (端口 / Access Log)
+    if [[ -f /usr/local/etc/xray/config.json ]] && command -v jq >/dev/null 2>&1; then
+        if [[ -z "$(state_get xray_port "")" ]]; then
+            local cur_xp
+            cur_xp=$(jq -r '.inbounds[0].port // 443' /usr/local/etc/xray/config.json 2>/dev/null || echo "443")
+            state_set "xray_port" "$cur_xp"
+        fi
+        if [[ -z "$(state_get access_log "")" ]]; then
+            local cur_al
+            cur_al=$(jq -r '.log.access // "none"' /usr/local/etc/xray/config.json 2>/dev/null || echo "on")
+            if [[ "$cur_al" == "none" ]]; then
+                state_set "access_log" "none"
+            else
+                state_set "access_log" "on"
+            fi
+        fi
+    fi
+
+    if [[ ${#patched_items[@]} -gt 0 ]]; then
+        msg_ok "基座热补丁已应用 (${#patched_items[@]} 项): ${patched_items[*]}"
+    else
+        msg_ok "系统基座已是最新安全基线，无需额外修补。"
+    fi
+
+    if [[ "$call_mode" == "menu" ]]; then
+        read -rp "按回车键返回..." _
+    fi
+}
+
+# ── 5. IPv6 治理、Reality 源站选择、WARP 连通性优选与纯 jq Xray 配置构建 ────────
 manage_ipv6_menu() {
     while true; do
         print_banner
         echo -e "${BOLD}${CYAN}🌐【IPv6 双栈网络治理与出站策略管理】${NC}\n"
 
-        # 探测当前状态
         local sys_dis
         sys_dis=$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo "0")
         local xray_v6_strat="原生直连"
@@ -1046,519 +1803,6 @@ manage_ipv6_menu() {
     done
 }
 
-# ── 10. 基础运行依赖安装 ─────────────────────────────────────────────────────
-install_dependencies() {
-    msg_step "【Step 1/7】更新软件源并安装基础运行工具链"
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq
-    apt-get install -y -qq curl wget jq unzip openssl iproute2 python3 ca-certificates \
-        ufw fail2ban python3-systemd procps dnsutils sudo logrotate unattended-upgrades >/dev/null 2>&1 || \
-    apt-get install -y -qq curl wget jq unzip openssl iproute2 python3 ca-certificates \
-        ufw fail2ban procps dnsutils sudo logrotate unattended-upgrades >/dev/null 2>&1
-    # 可选终端二维码工具 (安装失败不阻塞主流程)
-    apt-get install -y -qq qrencode >/dev/null 2>&1 || true
-
-    # 真正激活 unattended-upgrades 无人值守安全更新 (Debian 默认安装后并不自动开启)
-    cat <<'EOF' > /etc/apt/apt.conf.d/20auto-upgrades
-APT::Periodic::Update-Package-Lists "1";
-APT::Periodic::Unattended-Upgrade "1";
-EOF
-    systemctl enable unattended-upgrades >/dev/null 2>&1 || true
-    msg_ok "基础运行环境与无人值守安全更新就绪"
-}
-
-# ── 11. 用户体系与 SSH 端口智能感知加固 (清晰显示端口 + >30000 默认不折腾) ────
-setup_user_and_ssh() {
-    msg_step "【Step 2/7】配置专用运维用户、免密 sudo 与 SSH 端口安全迁移"
-
-    # 1. 扫描检测系统中已有的非 root sudoer 用户
-    local existing_sudoers=($(detect_existing_sudoers))
-    local chosen_user=""
-
-    if [[ ${#existing_sudoers[@]} -gt 0 ]]; then
-        echo -e "\n${BOLD}${CYAN}检测到系统中已存在具备 sudo 权限的非 root 用户:${NC} ${BOLD}${GREEN}${existing_sudoers[*]}${NC}"
-        echo -e "  ${BOLD}[1]${NC} ${GREEN}直接复用已有用户 (推荐，直接为其配置密钥链，避免产生多余用户)${NC}"
-        echo -e "  ${BOLD}[2]${NC} 新建专用运维用户"
-        read -rp "请选择 [1-2] (默认 1): " user_choice
-        user_choice=${user_choice:-1}
-
-        if [[ "$user_choice" == "1" ]]; then
-            if [[ ${#existing_sudoers[@]} -eq 1 ]]; then
-                chosen_user="${existing_sudoers[0]}"
-                msg_ok "已选定复用已有用户: ${BOLD}${GREEN}${chosen_user}${NC}"
-            else
-                echo "请选择要复用的具体用户:"
-                local u_idx=1
-                for u in "${existing_sudoers[@]}"; do
-                    echo "  [$u_idx] $u"
-                    u_idx=$((u_idx + 1))
-                done
-                read -rp "请输入编号 [1-${#existing_sudoers[@]}] (默认 1): " pick_u
-                pick_u=${pick_u:-1}
-                if ! [[ "$pick_u" =~ ^[0-9]+$ ]] || (( pick_u < 1 || pick_u > ${#existing_sudoers[@]} )); then
-                    msg_warn "编号超出范围，自动选定第 1 个用户。"
-                    pick_u=1
-                fi
-                local sel_idx=$((pick_u - 1))
-                chosen_user="${existing_sudoers[$sel_idx]}"
-                msg_ok "已选定复用已有用户: ${BOLD}${GREEN}${chosen_user}${NC}"
-            fi
-        fi
-    fi
-
-    # 若未复用已有用户，则新建用户 (严格校验 Linux 用户名合法性)
-    if [[ -z "$chosen_user" ]]; then
-        echo ""
-        while true; do
-            read -rp "请输入新运维用户名 [默认: ${DEFAULT_SAFE_USER}]: " input_user
-            chosen_user=${input_user:-$DEFAULT_SAFE_USER}
-            if [[ "$chosen_user" == "root" ]] || ! [[ "$chosen_user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
-                msg_warn "用户名 '${chosen_user}' 不合法 (须为小写字母/下划线开头，仅含小写字母/数字/_/-，且不能为 root)，请重新输入。"
-                continue
-            fi
-            break
-        done
-
-        if ! id -u "$chosen_user" >/dev/null 2>&1; then
-            msg_info "正在创建专用运维用户: ${chosen_user} ..."
-            useradd -m -s /bin/bash "$chosen_user"
-        fi
-        usermod -aG sudo "$chosen_user" >/dev/null 2>&1 || true
-        msg_ok "用户 ${chosen_user} 创建就绪"
-    fi
-
-    MAINT_USER="$chosen_user"
-
-    # 赋予无密码 sudo 权限 (先 visudo 语法校验再原子落盘，杜绝破坏 sudoers)
-    init_tmp_dir
-    local tmp_sudoers="${NW_TMP_DIR}/99-${MAINT_USER}"
-    printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$MAINT_USER" > "$tmp_sudoers"
-    chmod 0440 "$tmp_sudoers"
-    if command -v visudo >/dev/null 2>&1; then
-        if visudo -cf "$tmp_sudoers" >/dev/null 2>&1; then
-            mv -f "$tmp_sudoers" "/etc/sudoers.d/99-${MAINT_USER}"
-            chmod 0440 "/etc/sudoers.d/99-${MAINT_USER}"
-        else
-            rm -f "$tmp_sudoers"
-            msg_err "sudoers 语法校验未通过，跳过写入 /etc/sudoers.d/99-${MAINT_USER}！"
-        fi
-    else
-        mv -f "$tmp_sudoers" "/etc/sudoers.d/99-${MAINT_USER}"
-        chmod 0440 "/etc/sudoers.d/99-${MAINT_USER}"
-    fi
-
-    # 2. 配置专属 SSH 密钥链 (动态读取真实家目录，支持保持现有公钥 / sshid / 现场生成 / 手动粘贴)
-    local user_home
-    user_home=$(getent passwd "$MAINT_USER" | cut -d: -f6)
-    [[ -z "$user_home" ]] && user_home="/home/${MAINT_USER}"
-    local user_ssh_dir="${user_home}/.ssh"
-    mkdir -p "$user_ssh_dir" /root/.ssh
-    chmod 700 "$user_ssh_dir" /root/.ssh
-    touch "${user_ssh_dir}/authorized_keys"
-
-    local existing_valid_keys="" existing_key_count=0 default_key_mode="1"
-    if [[ -s "${user_ssh_dir}/authorized_keys" ]]; then
-        existing_valid_keys=$(validate_ssh_pubkey "$(cat "${user_ssh_dir}/authorized_keys")" || true)
-        if [[ -n "$existing_valid_keys" ]]; then
-            existing_key_count=$(printf '%s\n' "$existing_valid_keys" | wc -l | tr -d '[:space:]')
-            default_key_mode="0"
-        fi
-    fi
-
-    echo ""
-    msg_info "正在配置 ${MAINT_USER} 的 SSH Authorized Keys 认证密钥..."
-    echo -e "请选择 SSH 身份认证密钥配置方式："
-    if [[ "$existing_key_count" -gt 0 ]]; then
-        echo -e "  ${BOLD}[0]${NC} ${GREEN}✅ 保持现有公钥不变 (当前已检测到 ${existing_key_count} 条有效公钥，默认)${NC}"
-    fi
-    echo -e "  ${BOLD}[1]${NC} ${GREEN}🚀 在线同步 Termius 专属密钥链 (通过 sshid.io 动态拉取公钥)${NC}"
-    echo -e "  ${BOLD}[2]${NC} ${CYAN}🔑 现场为本节点生成全新独立 ED25519 密钥对 (即时输出私钥供本地保存)${NC}"
-    echo -e "  ${BOLD}[3]${NC} ✍️ 手动粘贴公钥字符串"
-    read -rp "请选择 [${default_key_mode}-3] (默认 ${default_key_mode}): " key_mode_choice
-    key_mode_choice=${key_mode_choice:-$default_key_mode}
-
-    case "$key_mode_choice" in
-        0)
-            if [[ "$existing_key_count" -gt 0 ]]; then
-                msg_ok "保持 ${MAINT_USER} 现有的 ${existing_key_count} 条有效 SSH 公钥不变"
-            else
-                msg_warn "未检测到有效现有公钥，稍后将触发应急密钥保护。"
-            fi
-            ;;
-        2)
-            msg_info "正在生成全新高安全 ED25519 密钥对..."
-            local tmp_key="${NW_TMP_DIR}/nodewizard_ed25519_${MAINT_USER}"
-            rm -f "${tmp_key}" "${tmp_key}.pub"
-            ssh-keygen -t ed25519 -N "" -f "$tmp_key" -C "${MAINT_USER}@${SERVER_IP}-$(date +%Y%m%d)" >/dev/null 2>&1
-
-            # 写入公钥
-            cat "${tmp_key}.pub" >> "${user_ssh_dir}/authorized_keys"
-
-            echo ""
-            echo "=========================================================================="
-            echo -e "  ${BOLD}${YELLOW}⚠️  【重要凭证】新节点专属 ED25519 私钥已生成，请立即完整复制保存！${NC}"
-            echo -e "  ${RED}关闭或断开此窗口后，服务器将不再保存此私钥！请直接导入 Termius 或本地私钥文件。${NC}"
-            echo "=========================================================================="
-            echo -e "${CYAN}${BOLD}"
-            cat "$tmp_key"
-            echo -e "${NC}"
-            echo "=========================================================================="
-            read -rp "请确认已将上述私钥完整复制并妥善保存好，按回车键继续后续加固流程..." _
-
-            # 安全粉碎擦除私钥 (即使提前 Ctrl+C 也会由 trap 自动清理)
-            shred -u "$tmp_key" 2>/dev/null || rm -f "$tmp_key"
-            rm -f "${tmp_key}.pub"
-            msg_ok "新节点专属 ED25519 密钥对配置就绪 (私钥已安全擦除)"
-            ;;
-        3)
-            echo ""
-            local attempt=0 pasted_key="" valid_pasted=""
-            while (( attempt < 3 )); do
-                read -rp "请粘贴您的公钥内容 (形如 ssh-ed25519 AAAA... 或 ssh-rsa AAAA...，直接回车跳过): " pasted_key
-                [[ -z "$pasted_key" ]] && break
-                if valid_pasted=$(validate_ssh_pubkey "$pasted_key"); then
-                    printf '%s\n' "$valid_pasted" >> "${user_ssh_dir}/authorized_keys"
-                    msg_ok "自定义公钥已通过格式校验并追加"
-                    break
-                else
-                    attempt=$((attempt + 1))
-                    msg_warn "输入的公钥格式无效 (请确保是完整公钥而非私钥或截断文本，剩余重试次数: $((3 - attempt)))"
-                fi
-            done
-            ;;
-        *)
-            # 模式 1: 动态在线同步 sshid.io/<username>
-            echo ""
-            msg_info "Termius 用户公钥在线同步服务 (由 sshid.io 提供)"
-            local sshid_username=""
-            read -rp "请输入您的 Termius / sshid 用户名 (直接回车跳过): " sshid_username
-            if [[ -n "$sshid_username" ]]; then
-                msg_info "正在向 https://sshid.io/${sshid_username} 在线同步最新公钥链..."
-                local fetched_keys="" valid_fetched=""
-                fetched_keys=$(curl -fsSL --max-time 8 "https://sshid.io/${sshid_username}" 2>/dev/null || curl -fsSL --max-time 8 "https://sshid.io/${sshid_username}/ED25519" 2>/dev/null || echo "")
-
-                if [[ -n "$fetched_keys" ]] && valid_fetched=$(validate_ssh_pubkey "$fetched_keys"); then
-                    printf '%s\n' "$valid_fetched" >> "${user_ssh_dir}/authorized_keys"
-                    local fetched_cnt
-                    fetched_cnt=$(printf '%s\n' "$valid_fetched" | wc -l | tr -d '[:space:]')
-                    msg_ok "成功从 sshid.io/@${sshid_username} 同步并校验通过 ${fetched_cnt} 条 SSH 公钥！"
-                else
-                    msg_warn "未能从 https://sshid.io/${sshid_username} 拉取到有效公钥，请核实用户名或网络连接。"
-                fi
-            fi
-            ;;
-    esac
-
-    # 询问是否追加辅助/备用公钥
-    echo ""
-    read -rp "是否需要追加一条自定义备用公钥作为双保险？[y/N] (默认 N): " add_backup_key
-    if [[ "$add_backup_key" =~ ^[Yy]$ ]]; then
-        read -rp "请粘贴备用公钥: " extra_key
-        local valid_extra=""
-        if [[ -n "$extra_key" ]] && valid_extra=$(validate_ssh_pubkey "$extra_key"); then
-            printf '%s\n' "$valid_extra" >> "${user_ssh_dir}/authorized_keys"
-            msg_ok "备用公钥已通过格式校验并追加"
-        elif [[ -n "$extra_key" ]]; then
-            msg_warn "备用公钥格式无效，已忽略以免破坏 authorized_keys。"
-        fi
-    fi
-
-    # 清洗并校验最终 authorized_keys：仅保留通过 ssh-keygen -lf 验证的有效公钥
-    local final_valid_keys=""
-    if [[ -s "${user_ssh_dir}/authorized_keys" ]]; then
-        final_valid_keys=$(validate_ssh_pubkey "$(cat "${user_ssh_dir}/authorized_keys")" || true)
-    fi
-
-    # 安全保底：如果仍无任何有效 SSH 公钥，强制生成一对临时密钥防止关闭密码登录后失联
-    if [[ -z "$final_valid_keys" ]]; then
-        echo ""
-        msg_warn "检测到当前未配置任何有效的 SSH 公钥！为防止关闭密码登录后失联，现为您自动生成紧急恢复 ED25519 密钥对..."
-        local emergency_key="${NW_TMP_DIR}/nodewizard_emergency_${MAINT_USER}"
-        rm -f "${emergency_key}" "${emergency_key}.pub"
-        ssh-keygen -t ed25519 -N "" -f "$emergency_key" -C "emergency-${MAINT_USER}@${SERVER_IP}" >/dev/null 2>&1
-        final_valid_keys=$(cat "${emergency_key}.pub")
-
-        echo "=========================================================================="
-        echo -e "  ${BOLD}${RED}⚠️  【紧急恢复私钥】请务必立即复制并保存以下私钥，否则您将无法登录服务器！${NC}"
-        echo "=========================================================================="
-        echo -e "${YELLOW}${BOLD}"
-        cat "$emergency_key"
-        echo -e "${NC}"
-        echo "=========================================================================="
-        read -rp "确认已复制此紧急私钥后，按回车键继续..." _
-        shred -u "$emergency_key" 2>/dev/null || rm -f "$emergency_key"
-        rm -f "${emergency_key}.pub"
-        msg_ok "紧急 ED25519 公钥已注入"
-    fi
-
-    printf '%s\n' "$final_valid_keys" | sort -u > "${user_ssh_dir}/authorized_keys"
-    chmod 600 "${user_ssh_dir}/authorized_keys"
-    chown -R "${MAINT_USER}:${MAINT_USER}" "$user_ssh_dir"
-
-    # 非破坏性合并同步 root 的 authorized_keys (保留云厂商可能已注入的原有 root 公钥)
-    touch /root/.ssh/authorized_keys
-    cat "${user_ssh_dir}/authorized_keys" >> /root/.ssh/authorized_keys
-    sort -u /root/.ssh/authorized_keys -o /root/.ssh/authorized_keys
-    chmod 600 /root/.ssh/authorized_keys
-    msg_ok "公钥凭据链注入完毕 (已校验并安全合并至 ${MAINT_USER} 与 root)"
-
-    # 3. 处理 Ubuntu 22.10+ / 24.04 的 systemd ssh.socket 干扰
-    if systemctl is-active ssh.socket >/dev/null 2>&1 || systemctl is-enabled ssh.socket >/dev/null 2>&1; then
-        systemctl disable --now ssh.socket >/dev/null 2>&1 || true
-        systemctl enable --now ssh.service >/dev/null 2>&1 || true
-    fi
-
-    # 4. SSH 端口智能感知与迁移策略 (>30000 判定)
-    OLD_SSH_PORT=$(get_current_ssh_port)
-    local need_change_port=false
-
-    echo ""
-    if [[ "$OLD_SSH_PORT" -gt 30000 && "$OLD_SSH_PORT" -le 65535 ]]; then
-        echo -e "${BOLD}${GREEN}[ OK ] 检测到当前 SSH 监听端口为: ${OLD_SSH_PORT} [已是安全高位端口 (>30000)]${NC}"
-        read -rp "是否保持现有端口 (${OLD_SSH_PORT})？[Y/n] (默认 Y，不改动避免 Termius 标签失效): " keep_port_choice
-        keep_port_choice=${keep_port_choice:-Y}
-        if [[ ! "$keep_port_choice" =~ ^[Yy]$ ]]; then
-            need_change_port=true
-        else
-            TARGET_SSH_PORT=$OLD_SSH_PORT
-            msg_ok "保持当前安全 SSH 端口: ${TARGET_SSH_PORT}"
-        fi
-    else
-        echo -e "${BOLD}${YELLOW}[WARN] 检测到当前 SSH 监听端口为: ${OLD_SSH_PORT} [非安全高位端口 (<=30000)，易遭扫描爆破]${NC}"
-        need_change_port=true
-    fi
-
-    if [[ "$need_change_port" == "true" ]]; then
-        local recommended_port
-        recommended_port=$(get_random_high_port)
-        echo -e "系统已为您计算推荐可用随机高位安全端口: ${BOLD}${GREEN}${recommended_port}${NC}"
-        read -rp "请输入新 SSH 端口 [直接回车默认使用随机高位 ${recommended_port}，或输入自定义端口]: " input_ssh_port
-        TARGET_SSH_PORT=${input_ssh_port:-$recommended_port}
-
-        # 合法性校验
-        if ! [[ "$TARGET_SSH_PORT" =~ ^[0-9]+$ ]] || [[ "$TARGET_SSH_PORT" -lt 1024 ]] || [[ "$TARGET_SSH_PORT" -gt 65535 ]]; then
-            msg_warn "输入端口不合法，自动回退采用推荐端口: ${recommended_port}"
-            TARGET_SSH_PORT=$recommended_port
-        fi
-    fi
-
-    msg_info "应用高安全级别 SSH 策略 (端口: ${TARGET_SSH_PORT}, 仅密钥登录, 禁用密码与 Root)..."
-    local ssh_conf="/etc/ssh/sshd_config"
-    local ssh_dropin_dir="/etc/ssh/sshd_config.d"
-    local ssh_dropin="${ssh_dropin_dir}/00-nodewizard.conf"
-    local ssh_bak="${ssh_conf}.bak_$(date +%Y%m%d%H%M%S)"
-    cp "$ssh_conf" "$ssh_bak"
-    chmod 600 "$ssh_bak" 2>/dev/null || true
-
-    # 1) 写入最高优先级 Drop-in (遵循 OpenSSH First-match wins 原则，优先级高于 50-cloud-init.conf)
-    mkdir -p "$ssh_dropin_dir"
-    cat <<EOF > "$ssh_dropin"
-# Managed by NodeWizard (${NW_VERSION})
-Port ${TARGET_SSH_PORT}
-PermitRootLogin no
-PasswordAuthentication no
-PubkeyAuthentication yes
-KbdInteractiveAuthentication no
-ChallengeResponseAuthentication no
-EOF
-    chmod 644 "$ssh_dropin"
-
-    # 确保主配置顶部包含 Include /etc/ssh/sshd_config.d/*.conf
-    if ! grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "$ssh_conf" 2>/dev/null; then
-        local tmp_sshd="${NW_TMP_DIR}/sshd_config.tmp"
-        { echo "Include /etc/ssh/sshd_config.d/*.conf"; cat "$ssh_conf"; } > "$tmp_sshd"
-        cat "$tmp_sshd" > "$ssh_conf"
-    fi
-
-    # 2) 同步收敛主配置与云厂商子配置中的冲突项 (避免多 Port 监听或旧版本 OpenSSH 忽略 Include)
-    sed -i -E "s/^[# ]*Port[[:space:]]+[0-9]+/Port ${TARGET_SSH_PORT}/" "$ssh_conf"
-    sed -i -E 's/^[# ]*PermitRootLogin[[:space:]]+.*/PermitRootLogin no/' "$ssh_conf"
-    sed -i -E 's/^[# ]*PasswordAuthentication[[:space:]]+.*/PasswordAuthentication no/' "$ssh_conf"
-    sed -i -E 's/^[# ]*PubkeyAuthentication[[:space:]]+.*/PubkeyAuthentication yes/' "$ssh_conf"
-    sed -i -E 's/^[# ]*KbdInteractiveAuthentication[[:space:]]+.*/KbdInteractiveAuthentication no/' "$ssh_conf"
-
-    for subconf in "${ssh_dropin_dir}"/*.conf; do
-        [[ -f "$subconf" && "$subconf" != "$ssh_dropin" ]] || continue
-        sed -i -E 's/^[[:space:]]*PasswordAuthentication[[:space:]]+yes/PasswordAuthentication no/I' "$subconf"
-        sed -i -E 's/^[[:space:]]*PermitRootLogin[[:space:]]+.*/PermitRootLogin no/I' "$subconf"
-        sed -i -E 's/^[[:space:]]*KbdInteractiveAuthentication[[:space:]]+yes/KbdInteractiveAuthentication no/I' "$subconf"
-        sed -i -E 's/^[[:space:]]*ChallengeResponseAuthentication[[:space:]]+yes/ChallengeResponseAuthentication no/I' "$subconf"
-        sed -i -E 's/^[[:space:]]*Port[[:space:]]+[0-9]+/# Port overridden by 00-nodewizard.conf/I' "$subconf"
-    done
-
-    # 防火墙先开孔，绝对防锁死
-    if command -v ufw >/dev/null 2>&1; then
-        ufw allow "${TARGET_SSH_PORT}/tcp" comment 'SSH Port' >/dev/null 2>&1 || true
-    fi
-
-    # 语法测试与安全回滚
-    if sshd -t 2>/dev/null; then
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null
-        msg_ok "SSH 服务已在端口生效: ${BOLD}${GREEN}${TARGET_SSH_PORT}${NC} (运维用户: ${MAINT_USER})"
-    else
-        cp -f "$ssh_bak" "$ssh_conf"
-        rm -f "$ssh_dropin"
-        msg_err "sshd 配置校验未通过！已自动回滚原有配置 (${ssh_bak})，请检查 ${ssh_conf}。"
-    fi
-}
-
-# ── 12. UFW 防火墙与 Fail2ban 自动防御 (含 UFW 历史旧端口清理) ─────────────────
-setup_firewall_and_security() {
-    local include_proxy_port="${1:-true}"
-    msg_step "【Step 3/7】配置 UFW 极简白名单防火墙与 Fail2ban 自动防御"
-
-    # 清理因端口变动产生的历史废弃 UFW 规则 (避免规则列表堆积)
-    if [[ -n "${OLD_SSH_PORT:-}" && "$OLD_SSH_PORT" != "$TARGET_SSH_PORT" ]]; then
-        msg_info "检测到 SSH 端口由 ${OLD_SSH_PORT} 变更为 ${TARGET_SSH_PORT}，正在清理 UFW 中旧端口规则..."
-        ufw delete allow "${OLD_SSH_PORT}/tcp" >/dev/null 2>&1 || true
-    fi
-
-    local proxy_port
-    proxy_port=$(state_get "xray_port" "443")
-    if [[ -f /usr/local/etc/xray/config.json ]] && command -v jq >/dev/null 2>&1; then
-        local cfg_p
-        cfg_p=$(jq -r '.inbounds[0].port // empty' /usr/local/etc/xray/config.json 2>/dev/null || echo "")
-        [[ "$cfg_p" =~ ^[0-9]+$ ]] && proxy_port="$cfg_p"
-    fi
-
-    ufw default deny incoming >/dev/null 2>&1
-    ufw default allow outgoing >/dev/null 2>&1
-    ufw allow "${TARGET_SSH_PORT}/tcp" comment 'SSH Port' >/dev/null 2>&1
-    if [[ "$include_proxy_port" == "true" || -f /usr/local/etc/xray/config.json ]]; then
-        msg_info "配置 UFW 极简入站白名单 (默认阻断，精准放行: ${TARGET_SSH_PORT}/tcp, ${proxy_port}/tcp)..."
-        ufw allow "${proxy_port}/tcp" comment 'Xray Reality Port' >/dev/null 2>&1
-    else
-        msg_info "配置 UFW 极简入站白名单 (默认阻断，精准放行: ${TARGET_SSH_PORT}/tcp)..."
-    fi
-    ufw --force enable >/dev/null 2>&1
-    msg_ok "UFW 防火墙启用就绪"
-
-    # 自动适配 Fail2ban 封禁动作 (优先联动 UFW，避免 Debian 12 缺 iptables 报错)
-    local f2b_banaction="ufw"
-    if ! command -v ufw >/dev/null 2>&1; then
-        if command -v nft >/dev/null 2>&1; then
-            f2b_banaction="nftables-multiport"
-        else
-            f2b_banaction="iptables-multiport"
-        fi
-    fi
-
-    msg_info "配置 Fail2ban 联动防御 (监控端口: ${TARGET_SSH_PORT}, 动作: ${f2b_banaction}, 3 次失败封禁 24 小时)..."
-    cat <<EOF > /etc/fail2ban/jail.local
-[DEFAULT]
-bantime   = 86400
-findtime  = 600
-maxretry  = 3
-backend   = systemd
-banaction = ${f2b_banaction}
-
-[sshd]
-enabled   = true
-port      = ${TARGET_SSH_PORT}
-logpath   = %(sshd_log)s
-EOF
-    systemctl enable fail2ban >/dev/null 2>&1 || true
-    systemctl restart fail2ban >/dev/null 2>&1 || true
-    if systemctl is-active --quiet fail2ban; then
-        msg_ok "Fail2ban 暴力破解守护已激活 (backend=systemd / banaction=${f2b_banaction})"
-    else
-        msg_warn "Fail2ban 启动失败！请执行 journalctl -u fail2ban -n 15 排查 (常见原因为缺少 python3-systemd)。"
-    fi
-}
-
-# ── 13. 系统底模优化与 tcpfit 预装 ───────────────────────────────────────────
-setup_system_base_and_tcpfit() {
-    msg_step "【Step 4/7】配置系统 BBR 原生保底、DNS、Swap、日志限额并预装 tcpfit"
-
-    # 0. 自动校正 /etc/hosts 缺失本机 hostname 问题 (消除 sudo 5秒延迟与解析报错)
-    ensure_hosts_entry "true"
-
-    # 1. Swap 内存保底 (兼容 Btrfs 与 LXC/OpenVZ 容器限制)
-    local total_swap_kb
-    total_swap_kb=$(grep SwapTotal /proc/meminfo | awk '{print $2}')
-    if [[ "$total_swap_kb" -lt 524288 ]]; then
-        msg_info "正在创建 1GB /swapfile 虚拟内存防小内存 OOM..."
-        local root_fstype
-        root_fstype=$(stat -f -c %T / 2>/dev/null || echo "")
-        if [[ "$root_fstype" == "btrfs" ]]; then
-            truncate -s 0 /swapfile 2>/dev/null || true
-            chattr +C /swapfile 2>/dev/null || true
-            dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none
-        else
-            fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none
-        fi
-        chmod 600 /swapfile
-        if mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile >/dev/null 2>&1; then
-            if ! grep -q '^/swapfile[[:space:]]' /etc/fstab; then
-                echo '/swapfile none swap sw 0 0' >> /etc/fstab
-            fi
-            msg_ok "1GB Swapfile 创建并激活成功"
-        else
-            rm -f /swapfile 2>/dev/null || true
-            msg_warn "当前环境不支持挂载 /swapfile (可能为 LXC/OpenVZ 容器或权限受限)，已清理临时文件并安全跳过。"
-        fi
-    else
-        msg_ok "系统已有足够 Swap (${total_swap_kb} kB)"
-    fi
-
-    # 2. 原生 BBR + FQ 保底生效、内核安全加固与 MPTCP 漏洞封堵
-    msg_info "启用内核原生 BBR + FQ 拥塞控制基线、网络防泛洪加固并锁定禁用 MPTCP..."
-    modprobe tcp_bbr 2>/dev/null || true
-    modprobe sch_fq 2>/dev/null || true
-    cat <<EOF > /etc/sysctl.d/99-bbr-baseline.conf
-vm.swappiness = 10
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-fs.file-max = 1048576
-net.core.somaxconn = 65535
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.tcp_syncookies = 1
-net.ipv4.conf.all.accept_redirects = 0
-net.ipv4.conf.default.accept_redirects = 0
-net.mptcp.enabled = 0
-EOF
-    sysctl --system >/dev/null 2>&1 || true
-    msg_ok "内核原生 BBR + FQ 基础调优与 MPTCP 漏洞封堵已生效"
-
-    # 3. 系统 DNS 解析器配置 (仅在 systemd-resolved 活跃时接管，避免纯净 Debian 假成功)
-    if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
-        msg_info "检测到 systemd-resolved 活跃，配置系统 DNS 至 Google/Cloudflare (8.8.8.8 / 8.8.4.4)..."
-        mkdir -p /etc/systemd/resolved.conf.d
-        cat <<EOF > /etc/systemd/resolved.conf.d/dns.conf
-[Resolve]
-DNS=8.8.8.8 8.8.4.4
-FallbackDNS=1.1.1.1 1.0.0.1
-EOF
-        systemctl restart systemd-resolved >/dev/null 2>&1 || true
-        msg_ok "systemd-resolved 上游 DNS 配置已生效"
-    else
-        local cur_ns
-        cur_ns=$(grep -E '^nameserver ' /etc/resolv.conf 2>/dev/null | awk '{print $2}' | tr '\n' ' ' || echo "未知")
-        msg_info "当前系统未启用 systemd-resolved (沿用 /etc/resolv.conf: ${cur_ns})；Xray 代理流量仍独立走加密 DoH。"
-    fi
-
-    # 4. journald 日志配额限制 (100MB 硬顶，防爆盘)
-    mkdir -p /etc/systemd/journald.conf.d
-    cat <<EOF > /etc/systemd/journald.conf.d/size-limit.conf
-[Journal]
-SystemMaxUse=100M
-RuntimeMaxUse=50M
-EOF
-    systemctl restart systemd-journald >/dev/null 2>&1 || true
-    msg_ok "systemd-journald 日志硬顶配额 (100MB) 生效"
-
-    # 5. 预装 tcpfit 工具至全局 PATH
-    msg_info "预装社区专业调优工具 tcpfit 至 /usr/local/bin/tcpfit ..."
-    if curl -fsSL --max-time 10 https://raw.githubusercontent.com/Kylin010/tcpfit/main/tcpfit.sh -o /usr/local/bin/tcpfit 2>/dev/null; then
-        chmod +x /usr/local/bin/tcpfit 2>/dev/null || true
-        msg_ok "tcpfit 预装完毕 (可随时在终端输入 ${BOLD}tcpfit${NC} 运行)"
-    else
-        msg_warn "tcpfit 下载超时，已跳过 (不影响主体部署，后续可通过 nw upgrade 补装)。"
-    fi
-}
-
-# ── 14. IPv6 双栈治理策略交互 ─────────────────────────────────────────────────
 configure_ipv6_policy() {
     msg_step "【Step 5/7】IPv6 双栈网络治理与防泄露策略配置"
 
@@ -1600,43 +1844,6 @@ configure_ipv6_policy() {
     fi
 }
 
-# ── 15. 自适应 Reality 伪装源站探测与选择 ─────────────────────────────────────
-probe_reality_target() {
-    local target="$1"
-    local host="${target%%:*}"
-    local port="${target##*:}"
-    [[ "$port" == "$host" || -z "$port" ]] && port="443"
-
-    local tls_out="" tls_ok=false alpn_h2=false rtt_ms="N/A"
-    if command -v openssl >/dev/null 2>&1; then
-        tls_out=$(timeout 5 openssl s_client -connect "${host}:${port}" -servername "$host" -tls1_3 -alpn h2 </dev/null 2>/dev/null || true)
-        if echo "$tls_out" | grep -qE 'TLSv1\.3|Protocol[[:space:]]*:[[:space:]]*TLSv1\.3'; then
-            tls_ok=true
-        fi
-        if echo "$tls_out" | grep -qE 'ALPN protocol:[[:space:]]*h2'; then
-            alpn_h2=true
-        fi
-    fi
-
-    if command -v curl >/dev/null 2>&1; then
-        local t_conn
-        t_conn=$(curl -s4I --max-time 4 -o /dev/null -w '%{time_connect}' "https://${host}:${port}" 2>/dev/null || echo "")
-        if [[ "$t_conn" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
-            rtt_ms=$(awk -v t="$t_conn" 'BEGIN { printf "%.1f ms", t * 1000 }')
-        fi
-    fi
-
-    if [[ "$tls_ok" == "true" ]]; then
-        local h2_badge="${GREEN}h2 ✅${NC}"
-        [[ "$alpn_h2" == "false" ]] && h2_badge="${YELLOW}未协商 h2 ⚠️${NC}"
-        msg_ok "伪装源站体检通过: ${BOLD}${host}:${port}${NC} [TLS 1.3 ✅ | ALPN: ${h2_badge} | TCP 建连 RTT: ${CYAN}${rtt_ms}${NC}]"
-        return 0
-    else
-        msg_warn "伪装源站体检异常: ${BOLD}${host}:${port}${NC} 未能完成 TLS 1.3 握手 (RTT: ${rtt_ms})，Reality 可能握手失败！"
-        return 1
-    fi
-}
-
 select_reality_target() {
     msg_step "【Step 6/7】自适应 Reality 伪装源站配置"
 
@@ -1645,7 +1852,6 @@ select_reality_target() {
         default_target="www.yahoo.co.jp:443"
     fi
 
-    # 若可复跑已有配置，则优先读取现有的 target
     if [[ -f /usr/local/etc/xray/config.json ]] && command -v jq >/dev/null 2>&1; then
         local curr_t
         curr_t=$(jq -r '.inbounds[0].streamSettings.realitySettings.target // empty' /usr/local/etc/xray/config.json 2>/dev/null)
@@ -1696,7 +1902,6 @@ select_reality_target() {
             esac
         fi
 
-        # 清理空白字符并校验格式，未带端口自动补全 :443
         REALITY_TARGET=$(printf '%s' "$REALITY_TARGET" | tr -d '[:space:]')
         if [[ "$REALITY_TARGET" != *:* ]]; then
             REALITY_TARGET="${REALITY_TARGET}:443"
@@ -1721,14 +1926,339 @@ select_reality_target() {
     msg_ok "选定 Reality Target: ${BOLD}${GREEN}${REALITY_TARGET}${NC} (SNI: ${REALITY_SNI})"
 }
 
-# ── 16. Xray 原生部署、WARP 兜底与深度分流矩阵 ─────────────────────────────────
+# 实测单个 Cloudflare WARP Endpoint 连通性 (通过临时本地 Xray SOCKS5 探测 cdn-cgi/trace)
+# 成功时 stdout 输出真实 WARP 出口 IP 并返回 0，否则返回 1
+probe_warp_endpoint() {
+    local priv="$1"
+    local v4_addr="$2"
+    local peer_pub="$3"
+    local reserved_json="$4"
+    local endpoint="$5"
+
+    command -v xray >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 1
+    init_tmp_dir
+    local probe_port probe_cfg pid="" trace_out=""
+    probe_port=$(get_random_high_port)
+    probe_cfg="${NW_TMP_DIR}/warp_probe_${probe_port}.json"
+
+    jq -n \
+        --argjson port "$probe_port" \
+        --arg priv "$priv" \
+        --arg v4 "$v4_addr" \
+        --arg pub "$peer_pub" \
+        --arg ep "$endpoint" \
+        --argjson res "${reserved_json:-[0,0,0]}" \
+        '{
+            log: { loglevel: "none" },
+            inbounds: [{
+                listen: "127.0.0.1",
+                port: $port,
+                protocol: "socks",
+                settings: { udp: false }
+            }],
+            outbounds: [{
+                protocol: "wireguard",
+                settings: {
+                    secretKey: $priv,
+                    address: [$v4],
+                    peers: [{ publicKey: $pub, endpoint: $ep }],
+                    reserved: $res,
+                    mtu: 1280,
+                    noKernelTun: true,
+                    domainStrategy: "ForceIPv4"
+                },
+                tag: "warp"
+            }]
+        }' > "$probe_cfg" 2>/dev/null || return 1
+    chmod 600 "$probe_cfg" 2>/dev/null || true
+
+    xray run -c "$probe_cfg" >/dev/null 2>&1 &
+    pid=$!
+    sleep 0.8
+
+    local ok=1 warp_ip=""
+    if kill -0 "$pid" 2>/dev/null; then
+        trace_out=$(curl -fsSL --max-time 5 --socks5-hostname "127.0.0.1:${probe_port}" "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null || echo "")
+        if echo "$trace_out" | grep -qE '^warp=(on|plus)'; then
+            warp_ip=$(echo "$trace_out" | awk -F'=' '/^ip=/{print $2; exit}')
+            ok=0
+        fi
+    fi
+
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    rm -f "$probe_cfg" 2>/dev/null || true
+
+    if [[ "$ok" -eq 0 ]]; then
+        echo "${warp_ip:-unknown}"
+        return 0
+    fi
+    return 1
+}
+
+# 自动优选可用的 Cloudflare WARP Endpoint (优先测试已保存/默认端点，失败时自动轮询备选列表)
+select_best_warp_endpoint() {
+    local priv="$1"
+    local v4_addr="$2"
+    local peer_pub="$3"
+    local reserved_json="$4"
+    local preferred="${5:-162.159.192.1:2408}"
+
+    local -a candidates=("$preferred")
+    local ep
+    for ep in "${WARP_ENDPOINTS[@]}"; do
+        [[ "$ep" != "$preferred" ]] && candidates+=("$ep")
+    done
+
+    local exit_ip=""
+    for ep in "${candidates[@]}"; do
+        if exit_ip=$(probe_warp_endpoint "$priv" "$v4_addr" "$peer_pub" "$reserved_json" "$ep"); then
+            echo "${ep}|${exit_ip}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 纯 jq 结构化构建 Xray 生产级 config.json (告别脆弱文本拼接，为 v2.7 多协议入站扩展铺路)
+build_xray_config_json() {
+    local out_file="$1"
+    local access_log_val="$2"
+    local dns_query_strat="$3"
+    local xray_port="$4"
+    local vless_uuid="$5"
+    local reality_target="$6"
+    local reality_sni="$7"
+    local reality_priv_key="$8"
+    local reality_short_id="$9"
+    local freedom_dom_strat="${10}"
+    local has_warp="${11}"
+    local warp_priv="${12}"
+    local warp_v4="${13}"
+    local warp_v6="${14}"
+    local warp_peer_pub="${15}"
+    local warp_endpoint="${16}"
+    local warp_reserved="${17}"
+    local warp_dom_strat="${18}"
+    local ipv6_strategy="${19}"
+
+    local warp_addrs_json
+    if [[ "$ipv6_strategy" == "3" && -n "$warp_v6" ]]; then
+        warp_addrs_json=$(jq -nc --arg v4 "$warp_v4" --arg v6 "$warp_v6" '[$v4, $v6]')
+    else
+        warp_addrs_json=$(jq -nc --arg v4 "$warp_v4" '[$v4]')
+    fi
+
+    local v6_outbound=""
+    case "$ipv6_strategy" in
+        1|2) v6_outbound="block" ;;
+        3)
+            if [[ "$has_warp" == "true" ]]; then
+                v6_outbound="warp"
+            else
+                v6_outbound="block"
+            fi
+            ;;
+        *) v6_outbound="" ;;
+    esac
+
+    local warp_or_direct="direct"
+    [[ "$has_warp" == "true" ]] && warp_or_direct="warp"
+
+    jq -n \
+        --arg access_log "$access_log_val" \
+        --arg dns_qs "$dns_query_strat" \
+        --argjson port "$xray_port" \
+        --arg uuid "$vless_uuid" \
+        --arg target "$reality_target" \
+        --arg sni "$reality_sni" \
+        --arg priv "$reality_priv_key" \
+        --arg sid "$reality_short_id" \
+        --arg freedom_ds "$freedom_dom_strat" \
+        --argjson has_warp "$( [[ "$has_warp" == "true" ]] && echo true || echo false )" \
+        --arg w_priv "$warp_priv" \
+        --argjson w_addrs "$warp_addrs_json" \
+        --arg w_peer "$warp_peer_pub" \
+        --arg w_ep "${warp_endpoint:-162.159.192.1:2408}" \
+        --argjson w_res "${warp_reserved:-[0,0,0]}" \
+        --arg w_ds "$warp_dom_strat" \
+        --arg v6_out "$v6_outbound" \
+        --arg w_or_d "$warp_or_direct" \
+        '{
+            log: {
+                access: $access_log,
+                error: "/var/log/xray/error.log",
+                loglevel: "warning"
+            },
+            dns: {
+                queryStrategy: $dns_qs,
+                servers: [
+                    "https://1.1.1.1/dns-query",
+                    "https://8.8.8.8/dns-query",
+                    "1.1.1.1",
+                    "8.8.8.8",
+                    "localhost"
+                ]
+            },
+            inbounds: [
+                {
+                    tag: "vless-reality-in",
+                    port: $port,
+                    protocol: "vless",
+                    settings: {
+                        clients: [
+                            {
+                                id: $uuid,
+                                flow: "xtls-rprx-vision"
+                            }
+                        ],
+                        decryption: "none"
+                    },
+                    streamSettings: {
+                        network: "tcp",
+                        security: "reality",
+                        realitySettings: {
+                            show: false,
+                            target: $target,
+                            xver: 0,
+                            serverNames: [$sni],
+                            privateKey: $priv,
+                            shortIds: [$sid],
+                            minClientVer: "0.0.0"
+                        }
+                    },
+                    sniffing: {
+                        enabled: true,
+                        destOverride: ["http", "tls", "quic"]
+                    }
+                }
+            ],
+            outbounds: (
+                [
+                    {
+                        protocol: "freedom",
+                        streamSettings: {
+                            sockopt: {
+                                domainStrategy: $freedom_ds
+                            }
+                        },
+                        tag: "direct"
+                    },
+                    {
+                        protocol: "blackhole",
+                        tag: "block"
+                    }
+                ]
+                + (if $has_warp then [
+                    {
+                        protocol: "wireguard",
+                        settings: {
+                            secretKey: $w_priv,
+                            address: $w_addrs,
+                            peers: [
+                                {
+                                    publicKey: $w_peer,
+                                    endpoint: $w_ep
+                                }
+                            ],
+                            reserved: $w_res,
+                            mtu: 1280,
+                            noKernelTun: true,
+                            domainStrategy: $w_ds
+                        },
+                        tag: "warp"
+                    }
+                ] else [] end)
+            ),
+            routing: {
+                domainStrategy: "IPIfNonMatch",
+                rules: (
+                    [
+                        {
+                            type: "field",
+                            outboundTag: "block",
+                            domain: [
+                                "domain:geolocation.googleapis.com",
+                                "domain:geocode.googleapis.com",
+                                "domain:userlocation.googleapis.com",
+                                "domain:userlocations.googleapis.com",
+                                "domain:locationhistory-pa.googleapis.com",
+                                "domain:locationhistoryaggregates-pa.googleapis.com",
+                                "domain:locationhistoryplacedetails-pa.googleapis.com",
+                                "domain:semanticlocation-pa.googleapis.com",
+                                "domain:gs-loc.apple.com",
+                                "domain:gs-loc-cn.apple.com",
+                                "domain:maps-api.apple.com",
+                                "domain:ls.apple.com",
+                                "domain:location.services.mozilla.com",
+                                "domain:api.beacondb.net",
+                                "domain:location.microsoft.com",
+                                "domain:inference.location.live.net",
+                                "domain:api.skyhookwireless.com"
+                            ]
+                        },
+                        {
+                            type: "field",
+                            ip: ["geoip:private"],
+                            outboundTag: "block"
+                        },
+                        {
+                            type: "field",
+                            protocol: ["bittorrent"],
+                            outboundTag: "block"
+                        }
+                    ]
+                    + (if ($v6_out | length) > 0 then [
+                        {
+                            type: "field",
+                            ip: ["::/0"],
+                            outboundTag: $v6_out
+                        }
+                    ] else [] end)
+                    + [
+                        {
+                            type: "field",
+                            domain: [
+                                "domain:play.google.com",
+                                "domain:play-fe.googleapis.com",
+                                "domain:play.googleapis.com",
+                                "domain:play-lh.googleusercontent.com",
+                                "domain:gvt1.com",
+                                "domain:gvt2.com",
+                                "domain:gvt3.com",
+                                "domain:xn--ngstr-lra8j.com",
+                                "domain:maven.google.com",
+                                "domain:storage-download.googleapis.com",
+                                "domain:googleapis.cn",
+                                "domain:android.clients.google.com",
+                                "domain:dl.google.com",
+                                "domain:dl-ssl.google.com"
+                            ],
+                            outboundTag: $w_or_d
+                        },
+                        {
+                            type: "field",
+                            domain: ["geosite:google"],
+                            outboundTag: "direct"
+                        },
+                        {
+                            type: "field",
+                            ip: ["geoip:cn"],
+                            outboundTag: $w_or_d
+                        }
+                    ]
+                )
+            }
+        }' > "$out_file"
+}
+
 setup_xray_and_warp() {
     local run_mode="${1:-interactive}"
     if [[ "$run_mode" == "interactive" ]]; then
         msg_step "【Step 7/7】部署 Xray 原生核心、WARP 兜底与独家深度路由矩阵"
     fi
 
-    # 0. 确保 REALITY_TARGET、REALITY_SNI、XRAY_PORT 与 IPV6_STRATEGY 已定义 (支持从子菜单 [6]/[7] 直接调用)
+    # 0. 确保 REALITY_TARGET、REALITY_SNI、XRAY_PORT 与 IPV6_STRATEGY 已定义
     if [[ -z "${REALITY_TARGET:-}" ]]; then
         if [[ -f /usr/local/etc/xray/config.json ]] && command -v jq >/dev/null 2>&1; then
             REALITY_TARGET=$(jq -r '.inbounds[0].streamSettings.realitySettings.target // empty' /usr/local/etc/xray/config.json 2>/dev/null)
@@ -1745,7 +2275,6 @@ setup_xray_and_warp() {
         REALITY_SNI=$(echo "$REALITY_TARGET" | cut -d':' -f1)
     fi
 
-    # 保留已有监听端口或持久化端口 (默认 443)，并在交互模式下检测端口冲突
     local saved_port
     saved_port=$(state_get "xray_port" "443")
     if [[ -f /usr/local/etc/xray/config.json ]] && command -v jq >/dev/null 2>&1; then
@@ -1791,7 +2320,7 @@ setup_xray_and_warp() {
         fi
     fi
 
-    # 1. 选择并安装 Xray 核心轨道 (双轨制: 中转稳连经典版 v26.7.28 vs 最新后量子版 latest)
+    # 1. 选择并安装 Xray 核心轨道
     ensure_kernel_mptcp_disabled
     if [[ "$run_mode" == "interactive" ]]; then
         local cur_xv def_track="1"
@@ -1828,7 +2357,7 @@ setup_xray_and_warp() {
     fi
     [[ "$run_mode" != "silent" ]] && msg_ok "Xray 核心已就绪 (v$(get_installed_xray_ver))"
 
-    # 2. 创建系统级专用服务账户 xray:xray 并配置最小权限 systemd 沙箱 (用户态 WARP 仅需 CAP_NET_BIND_SERVICE)
+    # 2. 创建系统级专用服务账户 xray:xray 并配置最小权限 systemd 沙箱
     getent group xray >/dev/null 2>&1 || groupadd -r xray 2>/dev/null || true
     id -u xray >/dev/null 2>&1 || useradd -r -g xray -M -s /usr/sbin/nologin xray 2>/dev/null || true
 
@@ -1896,12 +2425,13 @@ EOF
         REALITY_SHORT_ID=$(openssl rand -hex 8)
     fi
 
-    # 4. 注册 Cloudflare WARP 原生 WireGuard 出站 (含 IPv4 & IPv6 双栈地址)
+    # 4. 注册/复用 Cloudflare WARP 原生 WireGuard 出站并优选 Endpoint
     local warp_priv="" warp_v4="" warp_v6="" warp_peer_pub="" warp_reserved="[0, 0, 0]"
+    local warp_endpoint
+    warp_endpoint=$(state_get "warp_endpoint" "162.159.192.1:2408")
     local has_warp=false
     local warp_cache="/usr/local/etc/xray/warp_account.json"
 
-    # 优先从本地持久化缓存或已有 config.json 复用 WARP 凭据
     if [[ -f "$warp_cache" ]]; then
         warp_priv=$(jq -r '.priv_key // empty' "$warp_cache" 2>/dev/null)
         warp_v4=$(jq -r '.v4_addr // empty' "$warp_cache" 2>/dev/null)
@@ -1915,36 +2445,32 @@ EOF
     fi
 
     if [[ "$has_warp" == "false" && -f /usr/local/etc/xray/config.json ]] && grep -q '"tag": "warp"' /usr/local/etc/xray/config.json 2>/dev/null; then
-        local w_priv w_v4 w_v6 w_peer w_res
+        local w_priv w_v4 w_v6 w_peer w_res w_ep
         w_priv=$(jq -r '.outbounds[] | select(.tag=="warp") | .settings.secretKey // empty' /usr/local/etc/xray/config.json 2>/dev/null)
         w_v4=$(jq -r '.outbounds[] | select(.tag=="warp") | .settings.address[0] // empty' /usr/local/etc/xray/config.json 2>/dev/null)
         w_v6=$(jq -r '.outbounds[] | select(.tag=="warp") | .settings.address[1] // empty' /usr/local/etc/xray/config.json 2>/dev/null)
         w_peer=$(jq -r '.outbounds[] | select(.tag=="warp") | .settings.peers[0].publicKey // empty' /usr/local/etc/xray/config.json 2>/dev/null)
+        w_ep=$(jq -r '.outbounds[] | select(.tag=="warp") | .settings.peers[0].endpoint // empty' /usr/local/etc/xray/config.json 2>/dev/null)
         w_res=$(jq -c '.outbounds[] | select(.tag=="warp") | .settings.reserved // empty' /usr/local/etc/xray/config.json 2>/dev/null)
         if [[ -n "$w_priv" && -n "$w_v4" ]]; then
             warp_priv="$w_priv"
             warp_v4="$w_v4"
             warp_v6="$w_v6"
             warp_peer_pub="$w_peer"
+            [[ -n "$w_ep" ]] && warp_endpoint="$w_ep"
             warp_reserved="${w_res:-[0, 0, 0]}"
             has_warp=true
             mkdir -p /usr/local/etc/xray
-            cat <<EOF > "$warp_cache"
-{
-  "priv_key": "${warp_priv}",
-  "v4_addr": "${warp_v4}",
-  "v6_addr": "${warp_v6}",
-  "peer_pub": "${warp_peer_pub}",
-  "reserved": ${warp_reserved}
-}
-EOF
+            jq -n \
+                --arg priv "$warp_priv" --arg v4 "$warp_v4" --arg v6 "$warp_v6" \
+                --arg pub "$warp_peer_pub" --argjson res "$warp_reserved" \
+                '{priv_key:$priv, v4_addr:$v4, v6_addr:$v6, peer_pub:$pub, reserved:$res}' > "$warp_cache"
             chown root:xray "$warp_cache" 2>/dev/null || true
             chmod 640 "$warp_cache" 2>/dev/null || true
             [[ "$run_mode" != "silent" ]] && msg_ok "成功复用现有 Cloudflare WARP 出站凭据 (IPv4: ${warp_v4})"
         fi
     fi
 
-    # 若选择了策略 3 (WARP IPv6 兜底) 但缓存中无 IPv6 地址，则重新向 Cloudflare 申请双栈凭据
     if [[ "${IPV6_STRATEGY:-1}" == "3" && -z "$warp_v6" ]]; then
         has_warp=false
     fi
@@ -2037,59 +2563,42 @@ PYEOF
         fi
     fi
 
-    # 5. 构建 Xray 配置中的 IPv6 专属分流规则块 (编号与菜单 1/2/3/4 严格对齐)
-    local v6_rule_block=""
+    # 实测并优选 WARP Endpoint (防止某些机房 UDP 2408 阻断导致 Play/CN 分流假通)
+    if [[ "$has_warp" == "true" && "$run_mode" == "interactive" ]]; then
+        msg_info "正在实测 Cloudflare WARP 隧道连通性并优选可用 Endpoint..."
+        local warp_probe_res=""
+        if warp_probe_res=$(select_best_warp_endpoint "$warp_priv" "$warp_v4" "$warp_peer_pub" "$warp_reserved" "$warp_endpoint"); then
+            warp_endpoint="${warp_probe_res%%|*}"
+            local warp_exit_ip="${warp_probe_res##*|}"
+            state_set "warp_endpoint" "$warp_endpoint"
+            msg_ok "WARP 隧道实测连通 ✅ (优选 Endpoint: ${BOLD}${warp_endpoint}${NC} | 真实出口 IP: ${CYAN}${warp_exit_ip}${NC})"
+        else
+            msg_warn "所有备选 WARP Endpoint 均探测超时 (当前机房可能限制 UDP 出站)，保留默认配置 ${warp_endpoint}；后续可用 nw test 复测。"
+        fi
+    fi
+
+    # 5. 计算 DNS 与出站 DomainStrategy
     local dns_query_strat="UseIPv4"
     local freedom_dom_strat="UseIPv4"
     local warp_dom_strat="ForceIPv4"
-    local warp_addr_json="\"${warp_v4}\""
-
     case "${IPV6_STRATEGY:-1}" in
         1|2)
-            # 1=系统内核禁用, 2=代理层阻断: 均在 Xray 路由层阻断 ::/0 并锁定 DNS 与 WARP 为纯 IPv4
-            v6_rule_block=$(cat <<'EOF'
-      {
-        "type": "field",
-        "ip": ["::/0"],
-        "outboundTag": "block"
-      },
-EOF
-)
             dns_query_strat="UseIPv4"
             freedom_dom_strat="UseIPv4"
             warp_dom_strat="ForceIPv4"
-            warp_addr_json="\"${warp_v4}\""
             ;;
         3)
-            # 3=IPv6 走 WARP 兜底 (仅在此模式下为 WARP 挂载 IPv6 地址并允许双栈解析)
-            local v6_target_tag="block"
-            [[ "$has_warp" == "true" ]] && v6_target_tag="warp"
-            v6_rule_block=$(cat <<EOF
-      {
-        "type": "field",
-        "ip": ["::/0"],
-        "outboundTag": "${v6_target_tag}"
-      },
-EOF
-)
             dns_query_strat="UseIP"
             freedom_dom_strat="UseIPv4"
             warp_dom_strat="ForceIP"
-            if [[ -n "$warp_v6" ]]; then
-                warp_addr_json="\"${warp_v4}\", \"${warp_v6}\""
-            fi
             ;;
         *)
-            # 4=恢复原生双栈直连: 解锁 DNS 与 freedom 出站的原生 IPv6 能力 (WARP 保持 IPv4 兜底)
-            v6_rule_block=""
             dns_query_strat="UseIP"
             freedom_dom_strat="UseIP"
             warp_dom_strat="ForceIPv4"
-            warp_addr_json="\"${warp_v4}\""
             ;;
     esac
 
-    # Access Log 隐私开关 (默认继承已有或 state_get，支持 none 隐私模式)
     local access_log_mode access_log_val="/var/log/xray/access.log"
     access_log_mode=$(state_get "access_log" "")
     if [[ -z "$access_log_mode" && -f /usr/local/etc/xray/config.json ]] && command -v jq >/dev/null 2>&1; then
@@ -2099,13 +2608,12 @@ EOF
     fi
     [[ "$access_log_mode" == "none" ]] && access_log_val="none"
 
-    # 6. 写入具有三重闭环与 DoH 加密解析的 config.json (先原子生成 + jq 校验再替换)
-    [[ "$run_mode" != "silent" ]] && msg_info "写入 Xray 生产级配置文件: /usr/local/etc/xray/config.json (端口: ${XRAY_PORT}/tcp)..."
+    # 6. 纯 jq 结构化生成 config.json 并原子落盘
+    [[ "$run_mode" != "silent" ]] && msg_info "通过 jq 结构化生成 Xray 配置文件: /usr/local/etc/xray/config.json (端口: ${XRAY_PORT}/tcp)..."
     mkdir -p /usr/local/etc/xray /var/log/xray /usr/local/share/xray
     chown -R xray:xray /var/log/xray /usr/local/share/xray 2>/dev/null || true
     chmod 750 /var/log/xray 2>/dev/null || true
 
-    # 安全备份现有配置 (强制 0640 权限防私钥泄漏，且仅保留最近 5 份备份)
     if [[ -f /usr/local/etc/xray/config.json ]]; then
         local cfg_bak="/usr/local/etc/xray/config.json.bak_$(date +%Y%m%d%H%M%S)"
         ( umask 027 && cp /usr/local/etc/xray/config.json "$cfg_bak" )
@@ -2116,198 +2624,26 @@ EOF
 
     init_tmp_dir
     local tmp_cfg="${NW_TMP_DIR}/xray_config.json"
-    cat <<EOF > "$tmp_cfg"
-{
-  "log": {
-    "access": "${access_log_val}",
-    "error": "/var/log/xray/error.log",
-    "loglevel": "warning"
-  },
-  "dns": {
-    "queryStrategy": "${dns_query_strat}",
-    "servers": [
-      "https://1.1.1.1/dns-query",
-      "https://8.8.8.8/dns-query",
-      "1.1.1.1",
-      "8.8.8.8",
-      "localhost"
-    ]
-  },
-  "inbounds": [
-    {
-      "port": ${XRAY_PORT},
-      "protocol": "vless",
-      "settings": {
-        "clients": [
-          {
-            "id": "${VLESS_UUID}",
-            "flow": "xtls-rprx-vision"
-          }
-        ],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "tcp",
-        "security": "reality",
-        "realitySettings": {
-          "show": false,
-          "target": "${REALITY_TARGET}",
-          "xver": 0,
-          "serverNames": [
-            "${REALITY_SNI}"
-          ],
-          "privateKey": "${REALITY_PRIV_KEY}",
-          "shortIds": [
-            "${REALITY_SHORT_ID}"
-          ],
-          "minClientVer": "0.0.0"
-        }
-      },
-      "sniffing": {
-        "enabled": true,
-        "destOverride": [
-          "http",
-          "tls",
-          "quic"
-        ]
-      }
-    }
-  ],
-  "outbounds": [
-    {
-      "protocol": "freedom",
-      "streamSettings": {
-        "sockopt": {
-          "domainStrategy": "${freedom_dom_strat}"
-        }
-      },
-      "tag": "direct"
-    },
-    {
-      "protocol": "blackhole",
-      "tag": "block"
-    }$(if [[ "$has_warp" == "true" ]]; then cat <<WARP_JSON
-,
-    {
-      "protocol": "wireguard",
-      "settings": {
-        "secretKey": "${warp_priv}",
-        "address": [
-          ${warp_addr_json}
-        ],
-        "peers": [
-          {
-            "publicKey": "${warp_peer_pub}",
-            "endpoint": "162.159.192.1:2408"
-          }
-        ],
-        "reserved": ${warp_reserved},
-        "mtu": 1280,
-        "noKernelTun": true,
-        "domainStrategy": "${warp_dom_strat}"
-      },
-      "tag": "warp"
-    }
-WARP_JSON
-fi)
-  ],
-  "routing": {
-    "domainStrategy": "IPIfNonMatch",
-    "rules": [
-      {
-        "type": "field",
-        "outboundTag": "block",
-        "domain": [
-          "domain:geolocation.googleapis.com",
-          "domain:geocode.googleapis.com",
-          "domain:userlocation.googleapis.com",
-          "domain:userlocations.googleapis.com",
-          "domain:locationhistory-pa.googleapis.com",
-          "domain:locationhistoryaggregates-pa.googleapis.com",
-          "domain:locationhistoryplacedetails-pa.googleapis.com",
-          "domain:semanticlocation-pa.googleapis.com",
-          "domain:gs-loc.apple.com",
-          "domain:gs-loc-cn.apple.com",
-          "domain:maps-api.apple.com",
-          "domain:ls.apple.com",
-          "domain:location.services.mozilla.com",
-          "domain:api.beacondb.net",
-          "domain:location.microsoft.com",
-          "domain:inference.location.live.net",
-          "domain:api.skyhookwireless.com"
-        ]
-      },
-      {
-        "type": "field",
-        "ip": [
-          "geoip:private"
-        ],
-        "outboundTag": "block"
-      },
-      {
-        "type": "field",
-        "protocol": [
-          "bittorrent"
-        ],
-        "outboundTag": "block"
-      },
-${v6_rule_block}
-      {
-        "type": "field",
-        "domain": [
-          "domain:play.google.com",
-          "domain:play-fe.googleapis.com",
-          "domain:play.googleapis.com",
-          "domain:play-lh.googleusercontent.com",
-          "domain:gvt1.com",
-          "domain:gvt2.com",
-          "domain:gvt3.com",
-          "domain:xn--ngstr-lra8j.com",
-          "domain:maven.google.com",
-          "domain:storage-download.googleapis.com",
-          "domain:googleapis.cn",
-          "domain:android.clients.google.com",
-          "domain:dl.google.com",
-          "domain:dl-ssl.google.com"
-        ],
-        "outboundTag": "$(if [[ "$has_warp" == "true" ]]; then echo "warp"; else echo "direct"; fi)"
-      },
-      {
-        "type": "field",
-        "domain": [
-          "geosite:google"
-        ],
-        "outboundTag": "direct"
-      },
-      {
-        "type": "field",
-        "ip": [
-          "geoip:cn"
-        ],
-        "outboundTag": "$(if [[ "$has_warp" == "true" ]]; then echo "warp"; else echo "direct"; fi)"
-      }
-    ]
-  }
-}
-EOF
-
-    if command -v jq >/dev/null 2>&1 && ! jq empty "$tmp_cfg" >/dev/null 2>&1; then
-        msg_err "生成的 Xray 配置文件 JSON 语法校验失败！已保留原有生产配置。"
+    if ! build_xray_config_json \
+        "$tmp_cfg" "$access_log_val" "$dns_query_strat" "$XRAY_PORT" "$VLESS_UUID" \
+        "$REALITY_TARGET" "$REALITY_SNI" "$REALITY_PRIV_KEY" "$REALITY_SHORT_ID" \
+        "$freedom_dom_strat" "$has_warp" "$warp_priv" "$warp_v4" "$warp_v6" \
+        "$warp_peer_pub" "$warp_endpoint" "$warp_reserved" "$warp_dom_strat" "${IPV6_STRATEGY:-1}" \
+        || ! jq empty "$tmp_cfg" >/dev/null 2>&1; then
+        msg_err "jq 生成 Xray 配置文件失败！已保留原有生产配置。"
         return 1
     fi
 
-    # 原子替换并收敛配置文件权限为 0640 (仅 root 与 xray 组可读)
     mv -f "$tmp_cfg" /usr/local/etc/xray/config.json
     chown root:xray /usr/local/etc/xray/config.json 2>/dev/null || chown xray:xray /usr/local/etc/xray/config.json 2>/dev/null || true
     chmod 640 /usr/local/etc/xray/config.json 2>/dev/null || true
     state_set "xray_port" "$XRAY_PORT"
 
-    # 若 UFW 防火墙处于激活状态，自动放行当前 Xray 端口 (修复菜单 [4] 单独部署时漏放行端口问题)
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qw "active"; then
         ufw allow "${XRAY_PORT}/tcp" comment 'Xray Reality Port' >/dev/null 2>&1 || true
     fi
 
-    # 7. 配置 Logrotate 轮转规则 (归属 xray:xray)
+    # 7. 配置 Logrotate 轮转规则
     [[ "$run_mode" != "silent" ]] && msg_info "配置 /etc/logrotate.d/xray 日志安全轮转 (每日轮转 / 单文件上限 20MB / 保留 7 份)..."
     cat <<'EOF' > /etc/logrotate.d/xray
 /var/log/xray/*.log {
@@ -2324,14 +2660,13 @@ EOF
 }
 EOF
 
-    # 8. 启动并测试 Xray (测试后强制重刷日志归属权，防止 root 测试生成的日志导致 xray 用户 Exit Code 23)
+    # 8. 启动并测试 Xray
     systemctl daemon-reload
     if xray run -test -c /usr/local/etc/xray/config.json >/dev/null 2>&1; then
         chown -R xray:xray /var/log/xray 2>/dev/null || true
         chmod 640 /var/log/xray/*.log 2>/dev/null || true
         systemctl restart xray
         systemctl enable xray >/dev/null 2>&1
-        # 清理旧版本内核态 WireGuard 遗留的 wg0 虚拟网卡，并在策略 1 下强制锁死内核 disable_ipv6=1
         ip link delete wg0 2>/dev/null || true
         if [[ "${IPV6_STRATEGY:-1}" == "1" ]]; then
             apply_kernel_ipv6_state "disable"
@@ -2343,11 +2678,10 @@ EOF
     fi
 }
 
-# ── 17. 社区扩展能力 (IP-Sentinel 原生交互 & 可选 tcpfit) ────────────────────
+# ── 6. 社区扩展、交付物、双轨热升级维护、体检与 Fail2ban 封禁管理 ────────────
 optional_community_extensions() {
     msg_step "【扩展组件】社区专业工具按需交互 (IP-Sentinel & tcpfit)"
 
-    # 1. IP-Sentinel 巡检哨兵
     echo ""
     read -rp "是否在此节点部署 IP-Sentinel 巡检与防风控哨兵？[y/N] (默认 N): " deploy_sentinel
     deploy_sentinel=${deploy_sentinel:-N}
@@ -2361,7 +2695,6 @@ optional_community_extensions() {
         msg_info "已跳过 IP-Sentinel 部署。"
     fi
 
-    # 2. tcpfit 深度画像与限速探测
     echo ""
     read -rp "是否立即启动 tcpfit 进行深度网络画像与限速拐点探测？[y/N] (默认 N，可随时在终端输入 tcpfit 单独执行): " run_tcpfit
     run_tcpfit=${run_tcpfit:-N}
@@ -2378,11 +2711,9 @@ optional_community_extensions() {
     fi
 }
 
-# ── 18. 客户端订阅配置与交付 ─────────────────────────────────────────────────
 generate_client_configs() {
     msg_step "【交付物】生成客户端开箱即用型订阅配置"
 
-    # 若从菜单 [4] 单独进入，动态回填当前 SSH 端口与运维用户，防未定义报错
     if [[ -z "${TARGET_SSH_PORT:-}" ]]; then
         TARGET_SSH_PORT=$(get_current_ssh_port)
     fi
@@ -2410,7 +2741,6 @@ generate_client_configs() {
     local domain_rly="${input_rly_dom:-$default_rly}"
     domain_rly=$(printf '%s' "$domain_rly" | tr -d '[:space:]')
 
-    # 持久化域名绑定，确保后续 nw link 与 nw upgrade 自动沿用
     state_set "domain_dir" "$domain_dir"
     state_set "domain_rly" "$domain_rly"
 
@@ -2442,7 +2772,6 @@ generate_client_configs() {
     echo "=========================================================================="
 }
 
-# ── 19. 核心与依赖热升级及维护中心 (菜单选项 [7]) ────────────────────────────
 upgrade_xray_core_and_migrate() {
     local call_mode="${1:-menu}"
     local target_track="${2:-}"
@@ -2455,7 +2784,7 @@ upgrade_xray_core_and_migrate() {
     fi
 
     if [[ -z "$target_track" ]]; then
-        echo -e "${BOLD}${CYAN}🔄【Xray 核心双轨切换与热升级向导】${NC} (当前已安装版本: ${BOLD}${GREEN}${old_xray_ver}${NC})\n"
+        echo -e "${BOLD}${CYAN}🔄【Xray 核心双轨切换与老机无损热升级向导】${NC} (当前已安装版本: ${BOLD}${GREEN}${old_xray_ver}${NC})\n"
         echo -e "请选择目标 Xray-core 内核轨道："
         echo -e "  ${BOLD}[1]${NC} ${GREEN}🛡️ 中转稳连经典版 (${XRAY_CLASSIC_VER}) [解决跨中转 connection closed 断流首选]${NC}"
         echo -e "      * 强制后量子前最后一个官方版本，TLS ClientHello 保持 ~500B 单包发送"
@@ -2473,19 +2802,22 @@ upgrade_xray_core_and_migrate() {
     fi
 
     XRAY_CORE_TRACK="$target_track"
-    msg_step "【核心与依赖热升级】正在同步系统依赖、切换 Xray 核心轨道 (${target_track})、更新 Geo 规则库与配置规范..."
+    msg_step "【核心与基座无损热升级】正在同步依赖、应用老机基座热补丁、切换 Xray 核心 (${target_track}) 并迁移配置..."
 
-    # 1. 更新系统关键基础依赖与内核 MPTCP 漏洞封堵
-    msg_info "1/4 正在同步 apt 软件源、更新基础组件并加固内核 MPTCP 安全基线..."
+    # 1. 更新系统关键基础依赖 + 自动应用老 VPS 零断连系统基座热补丁
+    msg_info "1/5 正在同步 apt 基础依赖 (含 python3-systemd)..."
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -y -qq >/dev/null 2>&1 || true
     apt-get install -y -qq curl wget jq unzip openssl ca-certificates logrotate python3 python3-systemd >/dev/null 2>&1 || \
     apt-get install -y -qq curl wget jq unzip openssl ca-certificates logrotate python3 >/dev/null 2>&1 || true
-    ensure_kernel_mptcp_disabled
-    msg_ok "系统关键基础依赖与内核 MPTCP 封堵 (net.mptcp.enabled=0) 已就绪"
+    apt-get install -y -qq qrencode >/dev/null 2>&1 || true
+    msg_ok "系统基础依赖同步就绪"
 
-    # 2. 按选定轨道安装/切换 Xray-core 与最新 GeoIP/GeoSite 路由规则库
-    msg_info "2/4 正在安装/切换 Xray-core 并同步最新 GeoIP/GeoSite 路由数据库 (原版本: ${old_xray_ver})..."
+    msg_info "2/5 正在应用老节点零断连基座热补丁 (Fail2ban/自动安全更新/防泛洪/历史备份权限)..."
+    apply_base_patches "inline"
+
+    # 3. 按选定轨道安装/切换 Xray-core 与最新 GeoIP/GeoSite 路由规则库
+    msg_info "3/5 正在安装/切换 Xray-core 并同步最新 GeoIP/GeoSite 路由数据库 (原版本: ${old_xray_ver})..."
     if ! install_xray_core_by_track "$target_track"; then
         msg_err "Xray-core 安装/切换失败，已保留原有服务配置。"
         if [[ "$call_mode" != "cli" ]]; then
@@ -2498,8 +2830,8 @@ upgrade_xray_core_and_migrate() {
     [[ -z "$new_xray_ver" ]] && new_xray_ver="未知"
     msg_ok "Xray-core 及 Geo 路由库已就绪: ${BOLD}${YELLOW}${old_xray_ver}${NC} -> ${BOLD}${GREEN}${new_xray_ver}${NC}"
 
-    # 3. 同步更新 tcpfit 工具
-    msg_info "3/4 正在同步最新版 tcpfit 网络调优工具..."
+    # 4. 同步更新 tcpfit 工具
+    msg_info "4/5 正在同步最新版 tcpfit 网络调优工具..."
     if curl -fsSL --max-time 10 https://raw.githubusercontent.com/Kylin010/tcpfit/main/tcpfit.sh -o /usr/local/bin/tcpfit 2>/dev/null; then
         chmod +x /usr/local/bin/tcpfit 2>/dev/null || true
         msg_ok "tcpfit 调优工具已同步"
@@ -2507,17 +2839,20 @@ upgrade_xray_core_and_migrate() {
         msg_warn "tcpfit 同步超时，跳过此项。"
     fi
 
-    # 4. 无损迁移现有 Xray 配置规范 (保留 UUID/Reality密钥/SNI/WARP/端口/IPv6策略)
+    # 5. 无损迁移现有 Xray 配置规范 (保留 UUID/Reality密钥/SNI/WARP/端口/IPv6策略)
     if [[ -f /usr/local/etc/xray/config.json ]]; then
-        msg_info "4/4 正在将现有 Xray 配置文件无损迁移至最新规范 (User=xray 最小权限沙箱 / noKernelTun / 安全路由排序)..."
+        msg_info "5/5 正在通过纯 jq 无损迁移 Xray 配置规范 (User=xray 最小权限沙箱 / noKernelTun / 安全路由排序)..."
         IPV6_STRATEGY="" REALITY_TARGET="" REALITY_SNI="" setup_xray_and_warp "migrate"
         echo ""
         echo "=========================================================================="
-        echo -e "  ${BOLD}${GREEN}🎉 节点核心轨道切换与无损配置迁移全部完成！${NC}"
+        echo -e "  ${BOLD}${GREEN}🎉 老机基座热补丁、Xray 核心轨道切换与无损配置迁移全部完成！${NC}"
         echo "=========================================================================="
         echo -e "  * Xray 核心版本 : ${BOLD}${old_xray_ver}${NC} -> ${BOLD}${GREEN}${new_xray_ver}${NC}"
         echo -e "  * 凭据保留状态  : ${BOLD}${GREEN}原有 UUID、Reality 密钥、端口、伪装源站、WARP 凭据、IPv6 策略 100% 原样保留${NC}"
-        echo -e "  * 权限与安全加固: ${BOLD}${CYAN}User=xray 最小权限沙箱、用户态 WARP、内核禁用 MPTCP、黑洞优先排序${NC}"
+        echo -e "  * 权限与安全加固: ${BOLD}${CYAN}User=xray 最小权限沙箱、用户态 WARP、Fail2ban/自动安全更新/防泛洪热补丁${NC}"
+        if [[ -z "$(state_get domain_dir "")" ]]; then
+            echo -e "  * ${YELLOW}💡 提示: 如本节点已绑定域名，可运行 ${BOLD}${GREEN}nw domain${NC}${YELLOW} 补录一次域名，后续 nw link 自动带出！${NC}"
+        fi
         if is_xray_pqc_enforced; then
             echo -e "  * ${BOLD}${YELLOW}⚠️ 客户端配置提醒 (后量子强制轨道):${NC}"
             echo -e "    请确保 Sub-Store 或客户端已为该节点开启 ${CYAN}support-x25519mlkem768: true${NC} (可输入 ${GREEN}nw link${NC} 提取最新链接)。"
@@ -2528,7 +2863,7 @@ upgrade_xray_core_and_migrate() {
         fi
         echo "=========================================================================="
     else
-        msg_warn "当前节点尚未部署 /usr/local/etc/xray/config.json，仅完成了 Xray 二进制核心与依赖预装。"
+        msg_warn "当前节点尚未部署 /usr/local/etc/xray/config.json，已完成系统基座热补丁与 Xray 二进制预装。"
     fi
 
     if [[ "$call_mode" != "cli" ]]; then
@@ -2588,51 +2923,88 @@ manage_update_menu() {
                 acc_badge="${YELLOW}记录中 (${cur_acc})${NC}"
             fi
         fi
-        echo -e "${BOLD}${CYAN}🔄【更新与维护中心 (双轨核心切换 & 规则库升级 & 配置无损迁移)】${NC}\n"
+        echo -e "${BOLD}${CYAN}🔄【更新与维护中心 (双轨切换 / 老机热补丁 / 规则库 / 域名与日志)】${NC}\n"
         echo -e "  * 当前脚本版本       : ${BOLD}${GREEN}${NW_VERSION}${NC} (${NW_UPDATED}) ${ver_badge}"
         echo -e "  * 当前 Xray 核心版本 : ${BOLD}${GREEN}${cur_xver}${NC} ${track_badge}"
         echo -e "  * Access 访问日志    : ${acc_badge}"
         echo -e "  * 快捷命令安装路径   : ${BOLD}${INSTALL_PATH}${NC} (别名: ${ALIAS_PATH})\n"
-        echo -e "${YELLOW}💡 提示: 若节点配合跨境四层中转 (如 nftables) 出现偶发 connection closed，请选择 [1] 切换至 ${XRAY_CLASSIC_VER} 经典单包版。${NC}\n"
+        echo -e "${YELLOW}💡 老 VPS 升级建议: 选 [4] 一条龙自动同步脚本 + 刷系统基座热补丁 + 无损迁移 Xray (不断 SSH、不换密钥)。${NC}\n"
         echo -e "请选择维护操作："
-        echo -e "  ${BOLD}[1]${NC} ${GREEN}🛡️ 切换/锁定至【中转稳连经典版 ${XRAY_CLASSIC_VER}】+ 更新 Geo 规则库与配置规范 (中转防断流强烈推荐)${NC}"
-        echo -e "  ${BOLD}[2]${NC} ${YELLOW}⚡ 升级至【最新后量子加密版 latest】+ 更新 Geo 规则库与配置规范 (适合纯直连节点)${NC}"
-        echo -e "  ${BOLD}[3]${NC} ${CYAN}📜 仅在线更新 NodeWizard 脚本自身 (优先 GitHub 官方源)${NC}"
-        echo -e "  ${BOLD}[4]${NC} ${MAGENTA}🚀 全量一条龙更新 (先同步最新 NodeWizard 脚本，再选择核心轨道并迁移配置)${NC}"
+        echo -e "  ${BOLD}[1]${NC} ${GREEN}🛡️ 切换/锁定至【中转稳连经典版 ${XRAY_CLASSIC_VER}】+ 基座热补丁 + Geo 规则库与配置迁移${NC}"
+        echo -e "  ${BOLD}[2]${NC} ${YELLOW}⚡ 升级至【最新后量子加密版 latest】+ 基座热补丁 + Geo 规则库与配置迁移${NC}"
+        echo -e "  ${BOLD}[3]${NC} ${CYAN}📜 仅在线更新 NodeWizard 脚本自身 (GitHub 官方源 + SHA256 校验)${NC}"
+        echo -e "  ${BOLD}[4]${NC} ${MAGENTA}🚀 老机全量一条龙升级 (先同步最新脚本，再刷基座热补丁与 Xray 无损迁移)${NC}"
         echo -e "  ${BOLD}[5]${NC} 🔒 切换 Xray Access 访问日志模式 (开启日志 / 隐私无日志 none)"
+        echo -e "  ${BOLD}[6]${NC} 🩹 仅执行系统基座热补丁 (不重启 Xray，零 SSH 断连风险)"
+        echo -e "  ${BOLD}[7]${NC} 🏷️ 配置/补录绑定域名、节点别名与 Clash 中继节点名 (nw domain)"
         echo -e "  ${BOLD}[0]${NC} 返回上级主菜单"
         echo "=========================================================================="
-        read -rp "请输入选项编号 [0-5] (默认 1): " up_choice
+        read -rp "请输入选项编号 [0-7] (默认 1): " up_choice
         up_choice=${up_choice:-1}
 
         case "$up_choice" in
-            1)
-                upgrade_xray_core_and_migrate "menu" "classic"
-                ;;
-            2)
-                upgrade_xray_core_and_migrate "menu" "latest"
-                ;;
-            3)
-                update_script
-                ;;
-            4)
-                update_script "upgrade"
-                ;;
-            5)
-                toggle_xray_access_log
-                ;;
-            0)
-                return
-                ;;
-            *)
-                msg_warn "输入无效，请重新选择。"
-                sleep 1
-                ;;
+            1) upgrade_xray_core_and_migrate "menu" "classic" ;;
+            2) upgrade_xray_core_and_migrate "menu" "latest" ;;
+            3) update_script ;;
+            4) update_script "upgrade" ;;
+            5) toggle_xray_access_log ;;
+            6) apply_base_patches "menu" ;;
+            7) manage_node_profile "menu" ;;
+            0) return ;;
+            *) msg_warn "输入无效，请重新选择。"; sleep 1 ;;
         esac
     done
 }
 
-# ── 20. 节点实时体检与日志诊断 (nw test / nw log / 菜单选项 [8]) ───────────────
+# Fail2ban 封禁列表查看与一键解封 (nw ban [list | unban <IP>])
+manage_fail2ban_bans() {
+    local subcmd="${1:-menu}"
+    local target_ip="${2:-}"
+
+    if ! systemctl is-active --quiet fail2ban 2>/dev/null; then
+        msg_warn "Fail2ban 服务未运行，无法查询或管理封禁列表。"
+        [[ "$subcmd" == "menu" ]] && read -rp "按回车键返回..." _
+        return 1
+    fi
+
+    if [[ "$subcmd" == "unban" && -n "$target_ip" ]]; then
+        if fail2ban-client set sshd unbanip "$target_ip" >/dev/null 2>&1; then
+            msg_ok "已从 Fail2ban sshd 封禁列表中解封 IP: ${BOLD}${GREEN}${target_ip}${NC}"
+        else
+            msg_err "解封失败，请确认 IP (${target_ip}) 是否在当前 sshd 封禁列表中。"
+        fi
+        return 0
+    fi
+
+    if [[ "$subcmd" == "list" ]]; then
+        fail2ban-client status sshd 2>/dev/null || msg_warn "未检测到 sshd jail。"
+        return 0
+    fi
+
+    while true; do
+        print_banner
+        echo -e "${BOLD}${CYAN}🛡️【Fail2ban SSH 封禁记录与快速解封】${NC}\n"
+        fail2ban-client status sshd 2>/dev/null || echo "  (未检测到 sshd jail)"
+        echo ""
+        echo "=========================================================================="
+        read -rp "输入要解封的 IP 地址 (输入 all 解封全部，或直接回车返回): " unban_input
+        unban_input=$(printf '%s' "$unban_input" | tr -d '[:space:]')
+        if [[ -z "$unban_input" ]]; then
+            return 0
+        elif [[ "$unban_input" == "all" ]]; then
+            fail2ban-client unban --all >/dev/null 2>&1 && msg_ok "已解封全部被封禁的 IP！" || msg_warn "解封操作返回非零。"
+            sleep 1
+        else
+            if fail2ban-client set sshd unbanip "$unban_input" >/dev/null 2>&1; then
+                msg_ok "已成功解封 IP: ${BOLD}${GREEN}${unban_input}${NC}"
+            else
+                msg_warn "解封失败：请核实 ${unban_input} 是否处于封禁列表中。"
+            fi
+            sleep 1
+        fi
+    done
+}
+
 run_node_diagnostics() {
     local call_mode="${1:-menu}"
     print_banner
@@ -2650,8 +3022,8 @@ run_node_diagnostics() {
         echo -e "  本机出站 IPv6     : ${BOLD}${GREEN}不可达 / 已封堵 (零 IPv6 泄露风险)${NC}"
     fi
 
-    # 2. Xray 服务、配置与监听端口核验
-    echo -e "\n${BOLD}${BLUE}2. Xray 核心与监听端口核验${NC}"
+    # 2. Xray 服务、配置、源站与 WARP 真实出口核验
+    echo -e "\n${BOLD}${BLUE}2. Xray 核心、伪装源站与 WARP 实测核验${NC}"
     if systemctl is-active --quiet xray 2>/dev/null; then
         local x_port x_target
         x_port=$(jq -r '.inbounds[0].port // 443' /usr/local/etc/xray/config.json 2>/dev/null || echo "443")
@@ -2671,9 +3043,26 @@ run_node_diagnostics() {
             probe_reality_target "$x_target" || true
         fi
         if grep -q '"tag": "warp"' /usr/local/etc/xray/config.json 2>/dev/null; then
-            local warp_ep
-            warp_ep=$(jq -r '.outbounds[] | select(.tag=="warp") | .settings.peers[0].endpoint // "162.159.192.1:2408"' /usr/local/etc/xray/config.json 2>/dev/null)
-            msg_ok "WARP WireGuard 出站已配置 (Endpoint: ${warp_ep} / 用户态 noKernelTun=true)"
+            local w_priv w_v4 w_peer w_res w_ep w_exit_ip=""
+            w_priv=$(jq -r '.outbounds[] | select(.tag=="warp") | .settings.secretKey // empty' /usr/local/etc/xray/config.json 2>/dev/null)
+            w_v4=$(jq -r '.outbounds[] | select(.tag=="warp") | .settings.address[0] // empty' /usr/local/etc/xray/config.json 2>/dev/null)
+            w_peer=$(jq -r '.outbounds[] | select(.tag=="warp") | .settings.peers[0].publicKey // empty' /usr/local/etc/xray/config.json 2>/dev/null)
+            w_ep=$(jq -r '.outbounds[] | select(.tag=="warp") | .settings.peers[0].endpoint // "162.159.192.1:2408"' /usr/local/etc/xray/config.json 2>/dev/null)
+            w_res=$(jq -c '.outbounds[] | select(.tag=="warp") | .settings.reserved // [0,0,0]' /usr/local/etc/xray/config.json 2>/dev/null)
+            msg_info "正在实测 WARP 隧道连通性 (Endpoint: ${w_ep})..."
+            if w_exit_ip=$(probe_warp_endpoint "$w_priv" "$w_v4" "$w_peer" "$w_res" "$w_ep"); then
+                msg_ok "WARP 隧道实测可用 ✅ (Endpoint: ${w_ep} | 真实出口 IP: ${CYAN}${w_exit_ip}${NC})"
+            else
+                msg_warn "当前 WARP Endpoint (${w_ep}) 探测超时！正在尝试自动寻找可用备用 Endpoint..."
+                local alt_res=""
+                if alt_res=$(select_best_warp_endpoint "$w_priv" "$w_v4" "$w_peer" "$w_res" "$w_ep"); then
+                    local best_ep="${alt_res%%|*}" best_ip="${alt_res##*|}"
+                    msg_ok "发现可用备用 Endpoint: ${BOLD}${GREEN}${best_ep}${NC} (出口 IP: ${best_ip})，建议重新应用配置或切换。"
+                    state_set "warp_endpoint" "$best_ep"
+                else
+                    msg_warn "全部备选 WARP Endpoint 均探测超时，当前机房可能阻断了 Cloudflare WARP UDP 流量。"
+                fi
+            fi
         else
             msg_warn "当前配置未启用 WARP 兜底出站"
         fi
@@ -2681,7 +3070,7 @@ run_node_diagnostics() {
         msg_warn "Xray 服务未安装或未处于运行状态"
     fi
 
-    # 3. SSH / UFW / Fail2ban 安全防线核验
+    # 3. SSH / UFW / Fail2ban / 自动更新安全防线核验
     echo -e "\n${BOLD}${BLUE}3. 安全防线实时状态${NC}"
     local eff_port eff_root eff_pwd
     eff_port=$(get_current_ssh_port)
@@ -2699,7 +3088,7 @@ run_node_diagnostics() {
         msg_ok "Fail2ban sshd 守卫运行中："
         [[ -n "$f2b_summary" ]] && echo "$f2b_summary"
     else
-        msg_warn "Fail2ban 未运行"
+        msg_warn "Fail2ban 未运行 (可运行 nw patch 尝试自动修复)"
     fi
 
     echo ""
@@ -2741,23 +3130,25 @@ view_service_logs() {
 manage_diagnostics_menu() {
     while true; do
         print_banner
-        echo -e "${BOLD}${CYAN}🩺【节点体检与日志诊断中心】${NC}\n"
-        echo -e "  ${BOLD}[1]${NC} ${GREEN}⚡ 运行一键节点体检 (出站 IP / IPv6 防泄露 / Reality 源站测速 / 监听端口 / Fail2ban)${NC}"
+        echo -e "${BOLD}${CYAN}🩺【节点体检、日志诊断与 Fail2ban 封禁管理中心】${NC}\n"
+        echo -e "  ${BOLD}[1]${NC} ${GREEN}⚡ 运行一键节点体检 (出站 IP / IPv6 防泄露 / Reality 测速 / WARP 实测 / Fail2ban)${NC}"
         echo -e "  ${BOLD}[2]${NC} ${CYAN}📜 查看 Xray 错误日志与 Fail2ban 封禁记录${NC}"
+        echo -e "  ${BOLD}[3]${NC} ${YELLOW}🛡️ Fail2ban 封禁列表管理与一键解封 IP (nw ban)${NC}"
         echo -e "  ${BOLD}[0]${NC} 返回上级主菜单"
         echo "=========================================================================="
-        read -rp "请输入选项编号 [0-2] (默认 1): " diag_choice
+        read -rp "请输入选项编号 [0-3] (默认 1): " diag_choice
         diag_choice=${diag_choice:-1}
         case "$diag_choice" in
             1) run_node_diagnostics "menu" ;;
             2) view_service_logs "menu" ;;
+            3) manage_fail2ban_bans "menu" ;;
             0) return ;;
             *) msg_warn "输入无效，请重新选择。"; sleep 1 ;;
         esac
     done
 }
 
-# ── 21. 调度入口与交互主菜单 ─────────────────────────────────────────────────
+# ── 7. 调度入口与交互主菜单 ──────────────────────────────────────────────────
 run_full_deployment() {
     install_dependencies
     setup_user_and_ssh
@@ -2801,12 +3192,13 @@ main() {
         echo -e "  ${GREEN}nw${NC} / ${GREEN}nodewiz${NC}          启动交互式主菜单"
         echo -e "  ${GREEN}nw status${NC}             直接查看当前节点配置巡检看板"
         echo -e "  ${GREEN}nw link [--qr]${NC}        提取版本自适应的 Clash Meta / VLESS 节点链接 (可选 --qr 输出二维码)"
-        echo -e "  ${GREEN}nw test${NC}               运行节点实时体检 (出站 IP / 源站测速 / 端口与安全防线核验)"
+        echo -e "  ${GREEN}nw domain${NC}             配置/补录绑定域名、节点别名与 Clash 中继节点名"
+        echo -e "  ${GREEN}nw patch${NC}              老机零断连基座热补丁 (同步 Fail2ban/自动安全更新/防泛洪/旧备份权限)"
+        echo -e "  ${GREEN}nw test${NC}               运行节点实时体检 (出站 IP / 源站测速 / WARP 实测 / 安全防线核验)"
         echo -e "  ${GREEN}nw log${NC}                查看 Xray 错误日志与 Fail2ban 封禁状态"
-        echo -e "  ${GREEN}nw upgrade${NC}            交互式切换/升级 Xray 核心轨道 (${XRAY_CLASSIC_VER} 经典版 / latest) 并迁移配置"
-        echo -e "  ${GREEN}nw upgrade classic${NC}    一键切换至 ${XRAY_CLASSIC_VER} 中转稳连经典版 (单包握手防断流)"
-        echo -e "  ${GREEN}nw upgrade latest${NC}     一键升级至最新后量子加密版 (强制 X25519MLKEM768)"
-        echo -e "  ${GREEN}nw update${NC}             从 GitHub 官方源同步更新最新版本的 NodeWizard 脚本"
+        echo -e "  ${GREEN}nw ban [list|unban IP]${NC}查看 Fail2ban 封禁列表或一键解封指定 IP"
+        echo -e "  ${GREEN}nw upgrade [classic|latest]${NC} 热升级 Xray 核心轨道 + 老机基座热补丁 + 无损配置迁移"
+        echo -e "  ${GREEN}nw update${NC}             从 GitHub 官方源同步更新 NodeWizard (附 SHA256 校验)"
         echo -e "  ${GREEN}nw -v${NC}                 查看本地与云端最新脚本版本号"
         exit 0
     fi
@@ -2818,7 +3210,6 @@ main() {
 
     detect_node_geo
 
-    # 支持命令行快捷参数: nw status | nw link [--qr] | nw test | nw log | nw upgrade [classic|latest]
     case "${1:-}" in
         status|check|-s)
             audit_node_status "cli"
@@ -2830,12 +3221,30 @@ main() {
             view_client_configs "cli" "$qr_cli"
             exit 0
             ;;
+        domain|profile|alias)
+            manage_node_profile "cli"
+            exit 0
+            ;;
+        patch|hotfix)
+            apply_base_patches "cli"
+            exit 0
+            ;;
         test|diag|doctor|-t)
             run_node_diagnostics "cli"
             exit 0
             ;;
         log|logs)
             view_service_logs "cli"
+            exit 0
+            ;;
+        ban|f2b)
+            if [[ "${2:-}" == "unban" && -n "${3:-}" ]]; then
+                manage_fail2ban_bans "unban" "$3"
+            elif [[ "${2:-}" == "list" || -z "${2:-}" ]]; then
+                manage_fail2ban_bans "list"
+            else
+                manage_fail2ban_bans "menu"
+            fi
             exit 0
             ;;
         upgrade|-U)
@@ -2853,7 +3262,7 @@ main() {
     while true; do
         print_banner
         echo -e "当前节点定位: ${BOLD}${NODE_FLAG} ${NODE_COUNTRY} - ${NODE_CITY}${NC} (IP: ${CYAN}${SERVER_IP}${NC})"
-        echo -e "全局快捷指令: 随时在终端输入 ${BOLD}${GREEN}nw${NC} 或 ${BOLD}${GREEN}nodewiz${NC} 即可呼出本面板 (支持 ${CYAN}nw status / link / test / log / upgrade / update${NC})\n"
+        echo -e "全局快捷指令: 随时输入 ${BOLD}${GREEN}nw${NC} / ${BOLD}${GREEN}nodewiz${NC} (支持 ${CYAN}status / link / domain / patch / test / log / ban / upgrade / update${NC})\n"
         echo -e "请选择操作模式："
         echo -e "  ${BOLD}[1]${NC} ${GREEN}🚀 一键开启 NodeWizard 全自动交付 (基座加固 + Xray + WARP + 订阅)${NC}"
         echo -e "  ${BOLD}[2]${NC} ${CYAN}🔍 巡检当前节点配置状态 (查看已配端口/用户/防火墙/BBR/代理状态)${NC}"
@@ -2861,41 +3270,22 @@ main() {
         echo -e "  ${BOLD}[4]${NC} ⚡ 仅安装 / 重构 Xray-Reality 核心与 WARP 路由矩阵"
         echo -e "  ${BOLD}[5]${NC} ${YELLOW}📋 查看当前客户端节点配置与订阅链接 (Clash Meta / Shadowrocket / 二维码)${NC}"
         echo -e "  ${BOLD}[6]${NC} ${MAGENTA}🌐 IPv6 双栈治理与出站策略管理 (内核阻断/代理阻断/WARP代付/一键恢复)${NC}"
-        echo -e "  ${BOLD}[7]${NC} ${BLUE}🔄 更新与维护中心 (双轨核心切换 / 规则库升级 / 访问日志开关 / 脚本更新)${NC}"
-        echo -e "  ${BOLD}[8]${NC} ${GREEN}🩺 节点实时体检与日志诊断 (源站 TLS1.3 测速 / Fail2ban / Xray 日志)${NC}"
+        echo -e "  ${BOLD}[7]${NC} ${BLUE}🔄 更新与维护中心 (双轨切换 / 老机热补丁 / 域名补录 / 日志开关 / 脚本更新)${NC}"
+        echo -e "  ${BOLD}[8]${NC} ${GREEN}🩺 节点实时体检、日志诊断与 Fail2ban 解封 (源站测速 / WARP 实测 / 日志)${NC}"
         echo -e "  ${BOLD}[0]${NC} 退出 NodeWizard"
         echo "=========================================================================="
         read -rp "请输入选项编号 [0-8] (默认 1): " main_opt
         main_opt=${main_opt:-1}
 
         case "$main_opt" in
-            1)
-                run_full_deployment
-                break
-                ;;
-            2)
-                audit_node_status
-                ;;
-            3)
-                run_security_only
-                break
-                ;;
-            4)
-                run_proxy_only
-                break
-                ;;
-            5)
-                view_client_configs
-                ;;
-            6)
-                manage_ipv6_menu
-                ;;
-            7)
-                manage_update_menu
-                ;;
-            8)
-                manage_diagnostics_menu
-                ;;
+            1) run_full_deployment; break ;;
+            2) audit_node_status ;;
+            3) run_security_only; break ;;
+            4) run_proxy_only; break ;;
+            5) view_client_configs ;;
+            6) manage_ipv6_menu ;;
+            7) manage_update_menu ;;
+            8) manage_diagnostics_menu ;;
             0)
                 echo -e "\n已退出 NodeWizard。后续随时输入 ${BOLD}${GREEN}nw${NC} 即可再次唤醒！"
                 exit 0
