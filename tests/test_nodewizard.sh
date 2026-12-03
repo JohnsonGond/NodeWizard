@@ -167,4 +167,104 @@ rc=0; verify_script_sha256 "$SCRIPT" || rc=$?
 unset -f curl
 echo "PASS: verify_script_sha256 (match / mismatch / unavailable)"
 
+# 10. build_xray_config_json with Xray-native Hysteria2 (plain, Salamander obfs, Brutal caps, 443 TCP+UDP coexistence)
+hy2_plain="${NW_TMP_DIR}/cfg_hy2_plain.json"
+build_xray_config_json \
+    "$hy2_plain" "none" "UseIPv4" "443" "11111111-1111-1111-1111-111111111111" \
+    "www.popsci.com:443" "www.popsci.com" "privkey" "0123456789abcdef" \
+    "UseIPv4" "true" "wpriv" "172.16.0.2/32" "" \
+    "wpub" "162.159.192.1:2408" "[1,2,3]" "ForceIPv4" "1" \
+    "true" "443" "MyHy2Pass123" "" "0" "0" "/usr/local/etc/xray/certs/fullchain.pem" "/usr/local/etc/xray/certs/privkey.pem"
+
+hy2_full="${NW_TMP_DIR}/cfg_hy2_full.json"
+build_xray_config_json \
+    "$hy2_full" "none" "UseIPv4" "443" "11111111-1111-1111-1111-111111111111" \
+    "www.popsci.com:443" "www.popsci.com" "privkey" "0123456789abcdef" \
+    "UseIPv4" "false" "" "" "" \
+    "" "" "[0,0,0]" "ForceIPv4" "2" \
+    "true" "8443" "MyHy2Pass123" "MyObfsSecret" "200" "500" "/usr/local/etc/xray/certs/fullchain.pem" "/usr/local/etc/xray/certs/privkey.pem"
+
+python3 - "$hy2_plain" "$hy2_full" <<'PYHY2'
+import sys, json
+
+plain = json.load(open(sys.argv[1]))
+assert len(plain["inbounds"]) == 2
+assert plain["inbounds"][0]["tag"] == "vless-reality-in"
+assert plain["inbounds"][0]["port"] == 443
+hy = plain["inbounds"][1]
+assert hy["tag"] == "hysteria2-in"
+assert hy["port"] == 443
+assert hy["protocol"] == "hysteria"
+assert hy["settings"]["version"] == 2
+assert hy["settings"]["users"][0]["auth"] == "MyHy2Pass123"
+ss = hy["streamSettings"]
+assert ss["network"] == "hysteria"
+assert ss["security"] == "tls"
+assert ss["tlsSettings"]["alpn"] == ["h3"]
+assert ss["tlsSettings"]["certificates"][0]["certificateFile"] == "/usr/local/etc/xray/certs/fullchain.pem"
+assert ss["hysteriaSettings"]["version"] == 2
+assert ss["hysteriaSettings"]["auth"] == "MyHy2Pass123"
+assert "finalmask" not in ss
+
+full = json.load(open(sys.argv[2]))
+hy2 = full["inbounds"][1]
+assert hy2["port"] == 8443
+fm = hy2["streamSettings"]["finalmask"]
+assert fm["udp"][0]["type"] == "salamander"
+assert fm["udp"][0]["settings"]["password"] == "MyObfsSecret"
+assert fm["quicParams"]["congestion"] == "brutal"
+assert fm["quicParams"]["brutalUp"] == "200 mbps"
+assert fm["quicParams"]["brutalDown"] == "500 mbps"
+PYHY2
+echo "PASS: build_xray_config_json (Hysteria2 plain + Salamander + Brutal + 443 TCP/UDP coexistence)"
+
+# 11. render_client_configs with Hysteria2 enabled (strict skip-cert-verify: false, ports, obfs, URI)
+state_set "hy2_enabled" "true"
+state_set "hy2_port" "443"
+state_set "hy2_sni" "us1-dir.example.com"
+state_set "hy2_pass" "Hy2Pass@Test"
+state_set "hy2_obfs_pass" "ObfsKey99"
+state_set "hy2_up_mbps" "200"
+state_set "hy2_down_mbps" "500"
+state_set "hy2_hop_range" "20000-50000"
+
+get_installed_xray_ver() { echo "26.7.28"; }
+out_hy2=$(render_client_configs "443" "uuid-123" "www.popsci.com" "www.popsci.com:443" "pub-xyz" "abcdef12" "us1-dir.example.com" "us1-rly.example.com" "Test Hy2" "false" "false")
+echo "$out_hy2" | grep -q 'type: hysteria2'
+echo "$out_hy2" | grep -q 'server: us1-dir.example.com'
+echo "$out_hy2" | grep -q 'ports: 20000-50000'
+echo "$out_hy2" | grep -q 'hop-interval: 30'
+echo "$out_hy2" | grep -q 'obfs: salamander'
+echo "$out_hy2" | grep -q 'obfs-password: ObfsKey99'
+echo "$out_hy2" | grep -q 'up: "200 Mbps"'
+echo "$out_hy2" | grep -q 'down: "500 Mbps"'
+echo "$out_hy2" | grep -q 'skip-cert-verify: false'
+echo "$out_hy2" | grep -q 'hysteria2://Hy2Pass%40Test@us1-dir.example.com:443/?sni=us1-dir.example.com&mport=20000-50000&obfs=salamander&obfs-password=ObfsKey99#'
+! echo "$out_hy2" | grep -q 'insecure=1'
+echo "PASS: render_client_configs (Hysteria2 Mihomo YAML + hysteria2:// URI + strict TLS)"
+
+# 12. ensure_udp_buffer_floor respects existing tcpfit tuning (>= 8MB) and writes floor when < 8MB
+SYSCTL_UDP_CONF="${NW_TMP_DIR}/50-test-udp.conf"
+sysctl() {
+    if [[ "${1:-}" == "-n" ]]; then
+        echo "16777216"
+    fi
+    return 0
+}
+ensure_udp_buffer_floor "silent"
+[[ ! -f "$SYSCTL_UDP_CONF" ]] || { echo "FAIL: should not overwrite >= 8MB tcpfit buffer"; exit 1; }
+
+sysctl() {
+    if [[ "${1:-}" == "-n" ]]; then
+        echo "212992"
+    fi
+    return 0
+}
+ensure_udp_buffer_floor "silent"
+[[ -f "$SYSCTL_UDP_CONF" ]]
+grep -q 'net.core.rmem_max = 8388608' "$SYSCTL_UDP_CONF"
+grep -q 'net.core.wmem_max = 8388608' "$SYSCTL_UDP_CONF"
+unset -f sysctl
+echo "PASS: ensure_udp_buffer_floor (tcpfit-safe skip >= 8MB & floor write < 8MB)"
+
 echo "ALL NODEWIZARD TESTS PASSED!"

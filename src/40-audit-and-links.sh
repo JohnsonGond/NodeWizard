@@ -181,6 +181,36 @@ audit_node_status() {
             else
                 echo -e "  WARP 兜底出站     : ${YELLOW}未启用${NC}"
             fi
+
+            # ACME 真证书与 Hysteria2 扩展协议状态
+            if has_valid_tls_cert; then
+                local c_dom c_days c_mode
+                c_dom=$(get_cert_primary_domain)
+                c_days=$(get_cert_days_left)
+                c_mode=$(state_get "cert_mode" "acme")
+                echo -e "  ACME TLS 真证书   : ${BOLD}${GREEN}有效${NC} (${CYAN}${c_dom}${NC} | 剩余 ${BOLD}${c_days:-?} 天${NC} | 模式: ${c_mode})"
+            elif [[ "$(state_get hy2_enabled false)" == "true" ]]; then
+                echo -e "  ACME TLS 真证书   : ${BOLD}${RED}缺失或已过期 (请运行 nw cert 签发)${NC}"
+            else
+                echo -e "  ACME TLS 真证书   : 未签发 (纯 VLESS-Reality 无需证书)"
+            fi
+
+            local hy2_cfg_port
+            hy2_cfg_port=$(jq -r '.inbounds[] | select(.tag=="hysteria2-in") | .port // empty' /usr/local/etc/xray/config.json 2>/dev/null || echo "")
+            if [[ -n "$hy2_cfg_port" ]]; then
+                local hy2_sni hy2_obfs hy2_hop hy2_sock_badge=""
+                hy2_sni=$(state_get "hy2_sni" "$(get_cert_primary_domain)")
+                hy2_obfs=$(state_get "hy2_obfs_pass" "")
+                hy2_hop=$(state_get "hy2_hop_range" "")
+                if ss -ulnp 2>/dev/null | grep -qE ":${hy2_cfg_port}[[:space:]].*xray"; then
+                    hy2_sock_badge="监听活跃 ✅"
+                else
+                    hy2_sock_badge="${YELLOW}未检测到 UDP 监听${NC}"
+                fi
+                echo -e "  Hysteria2 扩展入站: ${BOLD}${GREEN}已启用${NC} (${BOLD}${hy2_cfg_port}/udp${NC} | SNI: ${CYAN}${hy2_sni:-未知}${NC}${hy2_obfs:+ | Salamander 混淆}${hy2_hop:+ | 跳跃: ${hy2_hop}} | ${hy2_sock_badge})"
+            else
+                echo -e "  Hysteria2 扩展入站: 未启用 (可运行 ${GREEN}nw hy2${NC} 一键开启)"
+            fi
         fi
     else
         echo -e "  Xray 服务状态     : ${YELLOW}未安装或未运行${NC}"
@@ -242,6 +272,35 @@ render_client_configs() {
     local dir_uri="vless://${uuid}@${domain_dir}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${sni}&fp=chrome&pbk=${pub_key}&sid=${short_id}${pqc_uri_param}&type=tcp&headerType=none#${encoded_dir_tag}"
     local rly_uri="vless://${uuid}@${domain_rly}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${sni}&fp=chrome&pbk=${pub_key}&sid=${short_id}${pqc_uri_param}&type=tcp&headerType=none#${encoded_rly_tag}"
 
+    # 读取可选 Hysteria2 入站配置
+    local hy2_en hy2_port hy2_sni hy2_pass hy2_obfs hy2_up hy2_down hy2_hop hy2_uri=""
+    hy2_en=$(state_get "hy2_enabled" "false")
+    hy2_pass=$(state_get "hy2_pass" "")
+    if [[ "$hy2_en" == "true" && -n "$hy2_pass" ]]; then
+        hy2_port=$(state_get "hy2_port" "443")
+        hy2_sni=$(state_get "hy2_sni" "$domain_dir")
+        hy2_obfs=$(state_get "hy2_obfs_pass" "")
+        hy2_up=$(state_get "hy2_up_mbps" "0")
+        hy2_down=$(state_get "hy2_down_mbps" "0")
+        hy2_hop=$(state_get "hy2_hop_range" "")
+
+        local hy2_pass_enc hy2_tag_enc hy2_qs
+        hy2_pass_enc=$(url_encode "$hy2_pass")
+        hy2_tag_enc=$(url_encode "${node_alias} [Hysteria2]")
+        hy2_qs="sni=${hy2_sni}"
+        if [[ -n "$hy2_hop" ]]; then
+            hy2_qs="${hy2_qs}&mport=${hy2_hop}"
+        fi
+        if [[ -n "$hy2_obfs" ]]; then
+            local hy2_obfs_enc
+            hy2_obfs_enc=$(url_encode "$hy2_obfs")
+            hy2_qs="${hy2_qs}&obfs=salamander&obfs-password=${hy2_obfs_enc}"
+        fi
+        hy2_uri="hysteria2://${hy2_pass_enc}@${hy2_sni}:${hy2_port}/?${hy2_qs}#${hy2_tag_enc}"
+    else
+        hy2_en="false"
+    fi
+
     echo ""
     echo "=========================================================================="
     echo -e "         ${BOLD}${GREEN}${header_title}${NC}"
@@ -263,8 +322,11 @@ render_client_configs() {
     echo -e "  Reality ShortId   : ${BOLD}${short_id}${NC}"
     echo -e "  VLESS UUID        : ${BOLD}${uuid}${NC}"
     echo -e "  Client Fingerprint: ${BOLD}chrome${NC}"
+    if [[ "$hy2_en" == "true" ]]; then
+        echo -e "  Hysteria2 扩展入站: ${BOLD}${GREEN}${hy2_port}/udp${NC} (SNI: ${CYAN}${hy2_sni}${NC}${hy2_hop:+ | 端口跳跃: ${hy2_hop}}${hy2_obfs:+ | Salamander 混淆} | 真 CA 严格校验证书)"
+    fi
     if [[ "$show_ssh_meta" == "true" ]]; then
-        echo -e "  全局快捷启动命令  : ${BOLD}${GREEN}nw${NC} / ${BOLD}${GREEN}nodewiz${NC} (status / link / domain / test / log / ban / patch / upgrade / update)"
+        echo -e "  全局快捷启动命令  : ${BOLD}${GREEN}nw${NC} / ${BOLD}${GREEN}nodewiz${NC} (status / link / cert / hy2 / domain / test / log / ban / patch / upgrade / update)"
         echo -e "  核心安全防线      : ${BOLD}UFW 白名单 / Fail2ban / Geolocation黑洞 / WARP兜底 / BBR / MPTCP封堵${NC}"
     fi
     echo "=========================================================================="
@@ -320,16 +382,60 @@ proxies:
     dialer-proxy: "${dialer_proxy}"
 EOF
 
+    if [[ "$hy2_en" == "true" ]]; then
+        cat <<EOF
+
+  # ================= 模式 3: Hysteria2 (UDP/QUIC 高速直连) =================
+  - name: "${node_alias} [Hysteria2]"
+    type: hysteria2
+    server: ${hy2_sni}
+    port: ${hy2_port}
+EOF
+        if [[ -n "$hy2_hop" ]]; then
+            cat <<EOF
+    ports: ${hy2_hop}
+    hop-interval: 30
+EOF
+        fi
+        cat <<EOF
+    password: ${hy2_pass}
+    sni: ${hy2_sni}
+    alpn:
+      - h3
+EOF
+        if [[ -n "$hy2_obfs" ]]; then
+            cat <<EOF
+    obfs: salamander
+    obfs-password: ${hy2_obfs}
+EOF
+        fi
+        if [[ "$hy2_up" =~ ^[0-9]+$ ]] && (( hy2_up > 0 )); then
+            echo "    up: \"${hy2_up} Mbps\""
+        fi
+        if [[ "$hy2_down" =~ ^[0-9]+$ ]] && (( hy2_down > 0 )); then
+            echo "    down: \"${hy2_down} Mbps\""
+        fi
+        echo "    skip-cert-verify: false"
+    fi
+
     echo -e "\n${BOLD}${BLUE}【2. Sub-Store / Shadowrocket / 通用一键导入链接】${NC}"
-    echo -e "* 直连模式："
+    echo -e "* 直连模式 (VLESS-Reality)："
     echo -e "${CYAN}${dir_uri}${NC}"
-    echo -e "* 链式中继落地模式："
+    echo -e "* 链式中继落地模式 (VLESS-Reality)："
     echo -e "${CYAN}${rly_uri}${NC}"
+    if [[ "$hy2_en" == "true" && -n "$hy2_uri" ]]; then
+        echo -e "* Hysteria2 高速直连模式 (UDP/QUIC)："
+        echo -e "${CYAN}${hy2_uri}${NC}"
+    fi
 
     if [[ "$show_qr" == "true" ]]; then
         if command -v qrencode >/dev/null 2>&1; then
-            echo -e "\n${BOLD}${BLUE}【3. 手机客户端扫码导入二维码 (直连模式)】${NC}"
+            echo -e "\n${BOLD}${BLUE}【3. 手机客户端扫码导入二维码 (VLESS 直连模式)】${NC}"
             qrencode -t ANSIUTF8 -m 2 "$dir_uri" 2>/dev/null || true
+            if [[ "$hy2_en" == "true" && -n "$hy2_uri" ]]; then
+                echo -e "\n${BOLD}${BLUE}【4. 手机客户端扫码导入二维码 (Hysteria2 高速模式)】${NC}"
+                qrencode -t ANSIUTF8 -m 2 "$hy2_uri" 2>/dev/null || true
+            fi
         else
             msg_warn "未安装 qrencode，无法生成终端二维码 (可执行 apt install -y qrencode)。"
         fi
@@ -380,8 +486,29 @@ view_client_configs() {
                 encoded_dir_tag=$(url_encode "${node_alias} [直连]")
                 is_xray_pqc_enforced && pqc_p="&support-x25519mlkem768=true"
                 local qr_uri="vless://${uuid}@${domain_dir}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${sni}&fp=chrome&pbk=${pub_key}&sid=${short_id}${pqc_p}&type=tcp&headerType=none#${encoded_dir_tag}"
-                echo -e "\n${BOLD}${BLUE}【手机客户端扫码导入二维码 (直连模式)】${NC}"
+                echo -e "\n${BOLD}${BLUE}【手机客户端扫码导入二维码 (VLESS 直连模式)】${NC}"
                 qrencode -t ANSIUTF8 -m 2 "$qr_uri" 2>/dev/null || true
+
+                local hy2_en hy2_pass
+                hy2_en=$(state_get "hy2_enabled" "false")
+                hy2_pass=$(state_get "hy2_pass" "")
+                if [[ "$hy2_en" == "true" && -n "$hy2_pass" ]]; then
+                    local hy2_port hy2_sni hy2_obfs hy2_hop hy2_qs hy2_pass_enc hy2_tag_enc hy2_qr_uri
+                    hy2_port=$(state_get "hy2_port" "443")
+                    hy2_sni=$(state_get "hy2_sni" "$domain_dir")
+                    hy2_obfs=$(state_get "hy2_obfs_pass" "")
+                    hy2_hop=$(state_get "hy2_hop_range" "")
+                    hy2_pass_enc=$(url_encode "$hy2_pass")
+                    hy2_tag_enc=$(url_encode "${node_alias} [Hysteria2]")
+                    hy2_qs="sni=${hy2_sni}"
+                    [[ -n "$hy2_hop" ]] && hy2_qs="${hy2_qs}&mport=${hy2_hop}"
+                    if [[ -n "$hy2_obfs" ]]; then
+                        hy2_qs="${hy2_qs}&obfs=salamander&obfs-password=$(url_encode "$hy2_obfs")"
+                    fi
+                    hy2_qr_uri="hysteria2://${hy2_pass_enc}@${hy2_sni}:${hy2_port}/?${hy2_qs}#${hy2_tag_enc}"
+                    echo -e "\n${BOLD}${BLUE}【手机客户端扫码导入二维码 (Hysteria2 高速模式)】${NC}"
+                    qrencode -t ANSIUTF8 -m 2 "$hy2_qr_uri" 2>/dev/null || true
+                fi
                 read -rp "按回车键返回主菜单..." _
             fi
         else

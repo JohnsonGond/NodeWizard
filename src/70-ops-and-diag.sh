@@ -81,6 +81,15 @@ generate_client_configs() {
     echo -e "    若机器位于 AWS / 阿里云 / 腾讯云 / 甲骨文 / 搬瓦工等，请在网页后台放行："
     echo -e "    - SSH 端口: ${BOLD}${YELLOW}${TARGET_SSH_PORT}/tcp${NC}"
     echo -e "    - Xray 端口: ${BOLD}${GREEN}${XRAY_PORT:-443}/tcp${NC}"
+    if [[ "$(state_get hy2_enabled false)" == "true" ]]; then
+        local sg_hy2_port sg_hy2_hop
+        sg_hy2_port=$(state_get "hy2_port" "443")
+        sg_hy2_hop=$(state_get "hy2_hop_range" "")
+        echo -e "    - Hysteria2 端口: ${BOLD}${GREEN}${sg_hy2_port}/udp${NC}"
+        if [[ -n "$sg_hy2_hop" ]]; then
+            echo -e "    - Hysteria2 跳跃端口段: ${BOLD}${GREEN}${sg_hy2_hop}/udp${NC}"
+        fi
+    fi
     echo ""
     echo -e " 2. ${BOLD}免密 SSH 登录测试 (千万别关当前窗口！)${NC}："
     echo -e "    请保持当前终端窗口打开，在本地另开新终端执行："
@@ -342,14 +351,14 @@ run_node_diagnostics() {
         echo -e "  本机出站 IPv6     : ${BOLD}${GREEN}不可达 / 已封堵 (零 IPv6 泄露风险)${NC}"
     fi
 
-    # 2. Xray 服务、配置、源站与 WARP 真实出口核验
-    echo -e "\n${BOLD}${BLUE}2. Xray 核心、伪装源站与 WARP 实测核验${NC}"
+    # 2. Xray 服务、配置、证书、多协议、源站与 WARP 真实出口核验
+    echo -e "\n${BOLD}${BLUE}2. Xray 核心、真证书、多协议与 WARP 实测核验${NC}"
     if systemctl is-active --quiet xray 2>/dev/null; then
         local x_port x_target
         x_port=$(jq -r '.inbounds[0].port // 443' /usr/local/etc/xray/config.json 2>/dev/null || echo "443")
         x_target=$(jq -r '.inbounds[0].streamSettings.realitySettings.target // empty' /usr/local/etc/xray/config.json 2>/dev/null || echo "")
         if ss -tlnp 2>/dev/null | grep -qE ":${x_port}[[:space:]].*xray"; then
-            msg_ok "Xray 正在监听 ${x_port}/tcp (进程活跃)"
+            msg_ok "Xray 正在监听 ${x_port}/tcp (VLESS-Reality 进程活跃)"
         else
             msg_warn "Xray 服务为 active，但未检测到监听 ${x_port}/tcp，请检查日志！"
         fi
@@ -359,6 +368,50 @@ run_node_diagnostics() {
         else
             msg_err "Xray 配置文件校验失败！"
         fi
+
+        # ACME 真证书有效期核验
+        if has_valid_tls_cert; then
+            local diag_cdom diag_cdays diag_csans
+            diag_cdom=$(get_cert_primary_domain)
+            diag_cdays=$(get_cert_days_left)
+            diag_csans=$(get_cert_san_list)
+            if [[ -n "$diag_cdays" && "$diag_cdays" =~ ^[0-9]+$ ]] && (( diag_cdays < 15 )); then
+                msg_warn "ACME TLS 真证书即将到期 (${diag_cdom} | 仅剩 ${diag_cdays} 天)，建议运行 nw cert 强制续签！"
+            else
+                msg_ok "ACME TLS 真证书有效 (${diag_cdom} | 剩余 ${diag_cdays:-?} 天 | SAN: ${diag_csans:-$diag_cdom})"
+            fi
+        elif [[ "$(state_get hy2_enabled false)" == "true" ]]; then
+            msg_err "Hysteria2 处于启用状态，但未检测到有效 TLS 证书，请运行 nw cert 重新签发！"
+        fi
+
+        # Hysteria2 入站 UDP 监听、缓冲区与端口跳跃核验
+        local diag_hy2_port
+        diag_hy2_port=$(jq -r '.inbounds[] | select(.tag=="hysteria2-in") | .port // empty' /usr/local/etc/xray/config.json 2>/dev/null || echo "")
+        if [[ -n "$diag_hy2_port" ]]; then
+            if ss -ulnp 2>/dev/null | grep -qE ":${diag_hy2_port}[[:space:]].*xray"; then
+                msg_ok "Xray Hysteria2 正在监听 ${diag_hy2_port}/udp (QUIC 活跃)"
+            else
+                msg_warn "配置包含 hysteria2-in (${diag_hy2_port}/udp)，但未检测到 UDP 监听，请检查日志！"
+            fi
+            local cur_rmem cur_wmem
+            cur_rmem=$(sysctl -n net.core.rmem_max 2>/dev/null || echo "0")
+            cur_wmem=$(sysctl -n net.core.wmem_max 2>/dev/null || echo "0")
+            if [[ "$cur_rmem" =~ ^[0-9]+$ && "$cur_wmem" =~ ^[0-9]+$ ]] && (( cur_rmem >= 8388608 && cur_wmem >= 8388608 )); then
+                msg_ok "内核 UDP 缓冲区充足 (rmem_max=${cur_rmem}, wmem_max=${cur_wmem} >= 8MB)"
+            else
+                msg_warn "内核 UDP 缓冲区偏小 (rmem_max=${cur_rmem}, wmem_max=${cur_wmem})，建议重新运行 nw hy2 或 tcpfit 调优"
+            fi
+            local diag_hop
+            diag_hop=$(state_get "hy2_hop_range" "")
+            if [[ -n "$diag_hop" ]]; then
+                if command -v nft >/dev/null 2>&1 && nft list table inet nodewizard_hy2 >/dev/null 2>&1; then
+                    msg_ok "nftables UDP 端口跳跃已激活 (${diag_hop}/udp -> :${diag_hy2_port})"
+                else
+                    msg_warn "已配置端口跳跃 (${diag_hop})，但未检测到 nftables 表 inet nodewizard_hy2，请检查 nodewizard-hy2-hop.service"
+                fi
+            fi
+        fi
+
         if [[ -n "$x_target" ]]; then
             probe_reality_target "$x_target" || true
         fi
@@ -451,7 +504,7 @@ manage_diagnostics_menu() {
     while true; do
         print_banner
         echo -e "${BOLD}${CYAN}🩺【节点体检、日志诊断与 Fail2ban 封禁管理中心】${NC}\n"
-        echo -e "  ${BOLD}[1]${NC} ${GREEN}⚡ 运行一键节点体检 (出站 IP / IPv6 防泄露 / Reality 测速 / WARP 实测 / Fail2ban)${NC}"
+        echo -e "  ${BOLD}[1]${NC} ${GREEN}⚡ 运行一键节点体检 (出站 IP / 证书 / Hysteria2 / Reality 测速 / WARP 实测 / Fail2ban)${NC}"
         echo -e "  ${BOLD}[2]${NC} ${CYAN}📜 查看 Xray 错误日志与 Fail2ban 封禁记录${NC}"
         echo -e "  ${BOLD}[3]${NC} ${YELLOW}🛡️ Fail2ban 封禁列表管理与一键解封 IP (nw ban)${NC}"
         echo -e "  ${BOLD}[0]${NC} 返回上级主菜单"

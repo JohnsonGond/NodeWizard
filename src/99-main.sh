@@ -7,6 +7,11 @@ run_full_deployment() {
     configure_ipv6_policy
     select_reality_target
     setup_xray_and_warp || return 1
+    echo ""
+    read -rp "是否顺便启用 Xray 原生 Hysteria2 (443/udp 高速协议，需 ACME 真证书)？[y/N] (默认 N，随时可通过 nw hy2 开启): " enable_hy2_now
+    if [[ "${enable_hy2_now:-N}" =~ ^[Yy]$ ]]; then
+        configure_hysteria2_interactive "deploy" || true
+    fi
     optional_community_extensions
     generate_client_configs
 }
@@ -24,6 +29,11 @@ run_proxy_only() {
     configure_ipv6_policy
     select_reality_target
     setup_xray_and_warp || return 1
+    echo ""
+    read -rp "是否顺便启用 Xray 原生 Hysteria2 (443/udp 高速协议，需 ACME 真证书)？[y/N] (默认 N，随时可通过 nw hy2 开启): " enable_hy2_now
+    if [[ "${enable_hy2_now:-N}" =~ ^[Yy]$ ]]; then
+        configure_hysteria2_interactive "deploy" || true
+    fi
     generate_client_configs
 }
 
@@ -41,10 +51,13 @@ main() {
         echo -e "${BOLD}${CYAN}NodeWizard (${NW_VERSION}) 快捷命令行用法:${NC}"
         echo -e "  ${GREEN}nw${NC} / ${GREEN}nodewiz${NC}          启动交互式主菜单"
         echo -e "  ${GREEN}nw status${NC}             直接查看当前节点配置巡检看板"
-        echo -e "  ${GREEN}nw link [--qr]${NC}        提取版本自适应的 Clash Meta / VLESS 节点链接 (可选 --qr 输出二维码)"
+        echo -e "  ${GREEN}nw link [--qr]${NC}        提取版本自适应的 Clash Meta / VLESS / Hysteria2 节点链接 (可选 --qr 输出二维码)"
+        echo -e "  ${GREEN}nw cert${NC}               ACME 真证书管理 (Cloudflare API DNS-01 首选 / HTTP-01 备用 / 自动续签)"
+        echo -e "  ${GREEN}nw hy2${NC}                管理 Xray 原生 Hysteria2 (443/udp + 可选 Salamander 混淆 / 端口跳跃)"
+        echo -e "  ${GREEN}nw proto${NC}              打开多协议扩展与真证书聚合管理中心"
         echo -e "  ${GREEN}nw domain${NC}             配置/补录绑定域名、节点别名与 Clash 中继节点名"
         echo -e "  ${GREEN}nw patch${NC}              老机零断连基座热补丁 (同步 Fail2ban/自动安全更新/防泛洪/旧备份权限)"
-        echo -e "  ${GREEN}nw test${NC}               运行节点实时体检 (出站 IP / 源站测速 / WARP 实测 / 安全防线核验)"
+        echo -e "  ${GREEN}nw test${NC}               运行节点实时体检 (出站 IP / 证书 / Hysteria2 / 源站测速 / WARP 实测 / 安全防线)"
         echo -e "  ${GREEN}nw log${NC}                查看 Xray 错误日志与 Fail2ban 封禁状态"
         echo -e "  ${GREEN}nw ban [list|unban IP]${NC}查看 Fail2ban 封禁列表或一键解封指定 IP"
         echo -e "  ${GREEN}nw upgrade [classic|latest]${NC} 热升级 Xray 核心轨道 + 老机基座热补丁 + 无损配置迁移"
@@ -69,6 +82,18 @@ main() {
             local qr_cli="false"
             [[ "${2:-}" =~ ^(--qr|-q|qr)$ ]] && qr_cli="true"
             view_client_configs "cli" "$qr_cli"
+            exit 0
+            ;;
+        cert|ssl|tls)
+            manage_cert_menu "cli"
+            exit 0
+            ;;
+        hy2|hysteria|hysteria2)
+            manage_hysteria2_menu "cli"
+            exit 0
+            ;;
+        proto|protocols)
+            manage_protocols_menu
             exit 0
             ;;
         domain|profile|alias)
@@ -112,19 +137,20 @@ main() {
     while true; do
         print_banner
         echo -e "当前节点定位: ${BOLD}${NODE_FLAG} ${NODE_COUNTRY} - ${NODE_CITY}${NC} (IP: ${CYAN}${SERVER_IP}${NC})"
-        echo -e "全局快捷指令: 随时输入 ${BOLD}${GREEN}nw${NC} / ${BOLD}${GREEN}nodewiz${NC} (支持 ${CYAN}status / link / domain / patch / test / log / ban / upgrade / update${NC})\n"
+        echo -e "全局快捷指令: 随时输入 ${BOLD}${GREEN}nw${NC} / ${BOLD}${GREEN}nodewiz${NC} (支持 ${CYAN}status / link / cert / hy2 / domain / patch / test / log / ban / upgrade / update${NC})\n"
         echo -e "请选择操作模式："
         echo -e "  ${BOLD}[1]${NC} ${GREEN}🚀 一键开启 NodeWizard 全自动交付 (基座加固 + Xray + WARP + 订阅)${NC}"
-        echo -e "  ${BOLD}[2]${NC} ${CYAN}🔍 巡检当前节点配置状态 (查看已配端口/用户/防火墙/BBR/代理状态)${NC}"
+        echo -e "  ${BOLD}[2]${NC} ${CYAN}🔍 巡检当前节点配置状态 (查看已配端口/用户/防火墙/BBR/证书/代理状态)${NC}"
         echo -e "  ${BOLD}[3]${NC} 🛡️ 仅执行系统安全与 SSH 端口加固 (用户/密钥/防火墙/Fail2ban)"
         echo -e "  ${BOLD}[4]${NC} ⚡ 仅安装 / 重构 Xray-Reality 核心与 WARP 路由矩阵"
-        echo -e "  ${BOLD}[5]${NC} ${YELLOW}📋 查看当前客户端节点配置与订阅链接 (Clash Meta / Shadowrocket / 二维码)${NC}"
+        echo -e "  ${BOLD}[5]${NC} ${YELLOW}📋 查看当前客户端节点配置与订阅链接 (Clash Meta / VLESS / Hysteria2 / 二维码)${NC}"
         echo -e "  ${BOLD}[6]${NC} ${MAGENTA}🌐 IPv6 双栈治理与出站策略管理 (内核阻断/代理阻断/WARP代付/一键恢复)${NC}"
         echo -e "  ${BOLD}[7]${NC} ${BLUE}🔄 更新与维护中心 (双轨切换 / 老机热补丁 / 域名补录 / 日志开关 / 脚本更新)${NC}"
-        echo -e "  ${BOLD}[8]${NC} ${GREEN}🩺 节点实时体检、日志诊断与 Fail2ban 解封 (源站测速 / WARP 实测 / 日志)${NC}"
+        echo -e "  ${BOLD}[8]${NC} ${GREEN}🩺 节点实时体检、日志诊断与 Fail2ban 解封 (证书 / Hy2 / 源站 / WARP / 日志)${NC}"
+        echo -e "  ${BOLD}[9]${NC} ${CYAN}🚀 多协议扩展与 ACME 真证书管理 (Hysteria2 443/udp / Cloudflare DNS-01 证书)${NC}"
         echo -e "  ${BOLD}[0]${NC} 退出 NodeWizard"
         echo "=========================================================================="
-        read -rp "请输入选项编号 [0-8] (默认 1): " main_opt
+        read -rp "请输入选项编号 [0-9] (默认 1): " main_opt
         main_opt=${main_opt:-1}
 
         case "$main_opt" in
@@ -136,6 +162,7 @@ main() {
             6) manage_ipv6_menu ;;
             7) manage_update_menu ;;
             8) manage_diagnostics_menu ;;
+            9) manage_protocols_menu ;;
             0)
                 echo -e "\n已退出 NodeWizard。后续随时输入 ${BOLD}${GREEN}nw${NC} 即可再次唤醒！"
                 exit 0
