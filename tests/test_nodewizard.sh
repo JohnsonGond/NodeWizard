@@ -267,4 +267,99 @@ grep -q 'net.core.wmem_max = 8388608' "$SYSCTL_UDP_CONF"
 unset -f sysctl
 echo "PASS: ensure_udp_buffer_floor (tcpfit-safe skip >= 8MB & floor write < 8MB)"
 
+# 13. domain_matches_san_list exact & RFC 6125 single-label wildcard matching
+domain_matches_san_list "us1-cdn.example.com" "us1-dir.example.com, us1-cdn.example.com"
+domain_matches_san_list "US1-CDN.EXAMPLE.COM" "*.example.com"
+! domain_matches_san_list "a.b.example.com" "*.example.com"
+! domain_matches_san_list "example.com" "*.example.com"
+! domain_matches_san_list "us1-cdn.example.com" "us1-dir.example.com"
+echo "PASS: domain_matches_san_list (exact, wildcard, case-insensitive, strict single-label)"
+
+# 14. build_xray_config_json triple-protocol coexistence (VLESS-Reality 443/tcp + Hysteria2 443/udp + VLESS-XHTTP 8443/tcp CDN & Reality)
+xhttp_cdn="${NW_TMP_DIR}/cfg_xhttp_cdn.json"
+build_xray_config_json \
+    "$xhttp_cdn" "none" "UseIPv4" "443" "11111111-1111-1111-1111-111111111111" \
+    "www.popsci.com:443" "www.popsci.com" "privkey" "0123456789abcdef" \
+    "UseIPv4" "true" "wpriv" "172.16.0.2/32" "" \
+    "wpub" "162.159.192.1:2408" "[1,2,3]" "ForceIPv4" "1" \
+    "true" "443" "MyHy2Pass123" "" "0" "0" "/usr/local/etc/xray/certs/fullchain.pem" "/usr/local/etc/xray/certs/privkey.pem" \
+    "true" "cdn" "8443" "us1-cdn.example.com" "/secretpath99"
+
+xhttp_rel="${NW_TMP_DIR}/cfg_xhttp_reality.json"
+build_xray_config_json \
+    "$xhttp_rel" "none" "UseIPv4" "443" "11111111-1111-1111-1111-111111111111" \
+    "www.popsci.com:443" "www.popsci.com" "privkey" "0123456789abcdef" \
+    "UseIPv4" "false" "" "" "" \
+    "" "" "[0,0,0]" "ForceIPv4" "2" \
+    "false" "443" "" "" "0" "0" "/usr/local/etc/xray/certs/fullchain.pem" "/usr/local/etc/xray/certs/privkey.pem" \
+    "true" "reality" "2053" "" "relpath01"
+
+xhttp_conflict="${NW_TMP_DIR}/cfg_xhttp_conflict.json"
+build_xray_config_json \
+    "$xhttp_conflict" "none" "UseIPv4" "443" "11111111-1111-1111-1111-111111111111" \
+    "www.popsci.com:443" "www.popsci.com" "privkey" "0123456789abcdef" \
+    "UseIPv4" "false" "" "" "" \
+    "" "" "[0,0,0]" "ForceIPv4" "2" \
+    "false" "443" "" "" "0" "0" "/usr/local/etc/xray/certs/fullchain.pem" "/usr/local/etc/xray/certs/privkey.pem" \
+    "true" "cdn" "443" "us1-cdn.example.com" "/conflict"
+
+python3 - "$xhttp_cdn" "$xhttp_rel" "$xhttp_conflict" <<'PYXHTTP'
+import sys, json
+
+cdn = json.load(open(sys.argv[1]))
+assert [i["tag"] for i in cdn["inbounds"]] == ["vless-reality-in", "hysteria2-in", "vless-xhttp-in"]
+xh = cdn["inbounds"][2]
+assert xh["port"] == 8443
+assert xh["protocol"] == "vless"
+assert "flow" not in xh["settings"]["clients"][0]
+ss = xh["streamSettings"]
+assert ss["network"] == "xhttp"
+assert ss["security"] == "tls"
+assert ss["tlsSettings"]["alpn"] == ["h2", "http/1.1"]
+assert ss["tlsSettings"]["certificates"][0]["certificateFile"] == "/usr/local/etc/xray/certs/fullchain.pem"
+assert ss["xhttpSettings"] == {"path": "/secretpath99", "mode": "auto", "host": "us1-cdn.example.com"}
+
+rel = json.load(open(sys.argv[2]))
+assert [i["tag"] for i in rel["inbounds"]] == ["vless-reality-in", "vless-xhttp-in"]
+xr = rel["inbounds"][1]
+assert xr["port"] == 2053
+ssr = xr["streamSettings"]
+assert ssr["network"] == "xhttp"
+assert ssr["security"] == "reality"
+assert ssr["realitySettings"]["shortIds"] == ["0123456789abcdef"]
+assert ssr["xhttpSettings"] == {"path": "/relpath01", "mode": "auto"}
+
+conf = json.load(open(sys.argv[3]))
+assert [i["tag"] for i in conf["inbounds"]] == ["vless-reality-in"], "Conflicting TCP port should skip vless-xhttp-in"
+PYXHTTP
+echo "PASS: build_xray_config_json (triple-protocol coexistence + XHTTP CDN/Reality + port conflict guard)"
+
+# 15. render_client_configs with VLESS-XHTTP (CDN & Reality)
+state_set "xhttp_enabled" "true"
+state_set "xhttp_mode" "cdn"
+state_set "xhttp_port" "8443"
+state_set "xhttp_host" "us1-cdn.example.com"
+state_set "xhttp_path" "/cdnpath123"
+
+get_installed_xray_ver() { echo "26.7.28"; }
+out_xh_cdn=$(render_client_configs "443" "uuid-123" "www.popsci.com" "www.popsci.com:443" "pub-xyz" "abcdef12" "us1-dir.example.com" "us1-rly.example.com" "Test XHTTP CDN" "false" "false")
+echo "$out_xh_cdn" | grep -q '\[XHTTP-CDN\]'
+echo "$out_xh_cdn" | grep -q 'network: xhttp'
+echo "$out_xh_cdn" | grep -q 'server: us1-cdn.example.com'
+echo "$out_xh_cdn" | grep -q 'port: 8443'
+echo "$out_xh_cdn" | grep -q 'path: "/cdnpath123"'
+echo "$out_xh_cdn" | grep -q 'host: "us1-cdn.example.com"'
+echo "$out_xh_cdn" | grep -q 'mode: packet-up'
+echo "$out_xh_cdn" | grep -q 'skip-cert-verify: false'
+echo "$out_xh_cdn" | grep -q 'vless://uuid-123@us1-cdn.example.com:8443?encryption=none&security=tls&sni=us1-cdn.example.com&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&host=us1-cdn.example.com&path=%2Fcdnpath123&mode=packet-up#'
+
+state_set "xhttp_mode" "reality"
+state_set "xhttp_port" "2053"
+out_xh_rel=$(render_client_configs "443" "uuid-123" "www.popsci.com" "www.popsci.com:443" "pub-xyz" "abcdef12" "us1-dir.example.com" "us1-rly.example.com" "Test XHTTP Reality" "false" "false")
+echo "$out_xh_rel" | grep -q '\[XHTTP-Reality\]'
+echo "$out_xh_rel" | grep -q 'port: 2053'
+echo "$out_xh_rel" | grep -q 'mode: stream-one'
+echo "$out_xh_rel" | grep -q 'vless://uuid-123@us1-dir.example.com:2053?encryption=none&security=reality&sni=www.popsci.com&fp=chrome&pbk=pub-xyz&sid=abcdef12&type=xhttp&path=%2Fcdnpath123&mode=stream-one#'
+echo "PASS: render_client_configs (VLESS-XHTTP CDN & Reality Mihomo YAML + vless:// URI)"
+
 echo "ALL NODEWIZARD TESTS PASSED!"

@@ -54,6 +54,43 @@ get_cert_issuer() {
     fi
 }
 
+# 检查给定 SAN 列表 (逗号分隔，支持 *.domain 泛域名) 是否覆盖目标域名
+domain_matches_san_list() {
+    local target="${1,,}"
+    local san_csv="${2,,}"
+    [[ -n "$target" && -n "$san_csv" ]] || return 1
+
+    local IFS=','
+    local entry
+    for entry in $san_csv; do
+        entry=$(printf '%s' "$entry" | tr -d '[:space:]')
+        [[ -z "$entry" ]] && continue
+        if [[ "$entry" == "$target" ]]; then
+            return 0
+        fi
+        # RFC 6125 单级通配符匹配: *.example.com 匹配 a.example.com，不匹配 a.b.example.com 或 example.com
+        if [[ "$entry" == \*.* ]]; then
+            local suffix="${entry#\*.}"
+            if [[ "$target" == *."$suffix" ]]; then
+                local prefix="${target%."$suffix"}"
+                if [[ -n "$prefix" && "$prefix" != *.* ]]; then
+                    return 0
+                fi
+            fi
+        fi
+    done
+    return 1
+}
+
+cert_covers_domain() {
+    local target="$1"
+    has_valid_tls_cert || return 1
+    local sans primary
+    sans=$(get_cert_san_list)
+    primary=$(get_cert_primary_domain)
+    domain_matches_san_list "$target" "${sans}${sans:+,}${primary}"
+}
+
 ensure_cert_permissions() {
     getent group xray >/dev/null 2>&1 || groupadd -r xray 2>/dev/null || true
     mkdir -p "$CERT_DIR"
@@ -166,8 +203,10 @@ issue_cert_cloudflare_dns01() {
     msg_info "正在通过 Cloudflare DNS-01 签发 Let's Encrypt ECDSA 真证书 (${primary_domain}${extra_domains_csv:+, $extra_domains_csv})..."
     init_tmp_dir
     local acme_log="${NW_TMP_DIR}/acme_dns01.log"
+    local -a force_args=()
+    [[ -d "/root/.acme.sh/${primary_domain}_ecc" ]] && force_args+=("--force")
     local acme_rc=0
-    CF_Token="$cf_token" "$ACME_BIN" --issue --dns dns_cf --server letsencrypt --keylength ec-256 "${domain_args[@]}" >"$acme_log" 2>&1 || acme_rc=$?
+    CF_Token="$cf_token" "$ACME_BIN" --issue --dns dns_cf --server letsencrypt --keylength ec-256 "${domain_args[@]}" "${force_args[@]}" >"$acme_log" 2>&1 || acme_rc=$?
     chmod 600 /root/.acme.sh/account.conf 2>/dev/null || true
     if [[ "$acme_rc" -eq 0 ]]; then
         if install_issued_cert_to_xray "$primary_domain"; then
@@ -211,8 +250,10 @@ issue_cert_http01() {
     echo -e "${YELLOW}>> 请确保 ${primary_domain} 的 A 记录已指向 ${SERVER_IP} 且 Cloudflare 为灰云 (DNS only)。${NC}"
     init_tmp_dir
     local acme_log="${NW_TMP_DIR}/acme_http01.log"
+    local -a force_args=()
+    [[ -d "/root/.acme.sh/${primary_domain}_ecc" ]] && force_args+=("--force")
     local rc=0
-    "$ACME_BIN" --issue --standalone --server letsencrypt --keylength ec-256 -d "$primary_domain" >"$acme_log" 2>&1 || rc=$?
+    "$ACME_BIN" --issue --standalone --server letsencrypt --keylength ec-256 -d "$primary_domain" "${force_args[@]}" >"$acme_log" 2>&1 || rc=$?
 
     if [[ "$ufw_temp_opened" == "true" ]]; then
         ufw delete allow 80/tcp >/dev/null 2>&1 || true
@@ -236,23 +277,30 @@ issue_cert_http01() {
 # 交互式签发/配置真证书向导 (可被 Hysteria2 / XHTTP 模块或 nw cert 直接调用)
 setup_tls_certificate() {
     local force_reissue="${1:-false}"
+    local required_domain="${2:-}"
 
     if [[ "$force_reissue" != "true" ]] && has_valid_tls_cert; then
         local cur_dom cur_sans cur_days
         cur_dom=$(get_cert_primary_domain)
         cur_sans=$(get_cert_san_list)
         cur_days=$(get_cert_days_left)
-        echo ""
-        msg_ok "检测到已有有效 TLS 真证书: ${BOLD}${GREEN}${cur_dom}${NC} (SAN: ${cur_sans:-$cur_dom} | 剩余 ${cur_days:-?} 天)"
-        read -rp "是否直接复用现有证书？[Y/n] (默认 Y): " reuse_cert
-        reuse_cert=${reuse_cert:-Y}
-        if [[ "$reuse_cert" =~ ^[Yy]$ ]]; then
-            ensure_cert_permissions
-            return 0
+        if [[ -z "$required_domain" ]] || cert_covers_domain "$required_domain"; then
+            echo ""
+            msg_ok "检测到已有有效 TLS 真证书: ${BOLD}${GREEN}${cur_dom}${NC} (SAN: ${cur_sans:-$cur_dom} | 剩余 ${cur_days:-?} 天${required_domain:+ | 已覆盖 ${required_domain} ✅})"
+            read -rp "是否直接复用现有证书？[Y/n] (默认 Y): " reuse_cert
+            reuse_cert=${reuse_cert:-Y}
+            if [[ "$reuse_cert" =~ ^[Yy]$ ]]; then
+                ensure_cert_permissions
+                return 0
+            fi
+        else
+            echo ""
+            msg_warn "现有 TLS 证书 (${cur_sans:-$cur_dom}) 尚未覆盖 ${BOLD}${CYAN}${required_domain}${NC}！"
+            echo -e "${YELLOW}💡 建议直接按默认选项通过 Cloudflare API DNS-01 合并签入，让现有 Hysteria2 与新 CDN 域名共享同一张真证书。${NC}"
         fi
     fi
 
-    # 默认优先带出已持久化的直连域名 (若是纯 IP 则留空提示输入)
+    # 默认优先带出已持久化的证书主域名或直连域名 (若是纯 IP 则尝试 required_domain)
     local saved_cert_dom saved_dir_dom default_dom=""
     saved_cert_dom=$(state_get "cert_domain" "")
     saved_dir_dom=$(state_get "domain_dir" "")
@@ -260,6 +308,8 @@ setup_tls_certificate() {
         default_dom="$saved_cert_dom"
     elif [[ -n "$saved_dir_dom" ]] && ! is_valid_ipv4 "$saved_dir_dom"; then
         default_dom="$saved_dir_dom"
+    elif [[ -n "$required_domain" ]]; then
+        default_dom="$required_domain"
     fi
 
     echo ""
@@ -275,7 +325,7 @@ setup_tls_certificate() {
     local target_domain=""
     while true; do
         if [[ -n "$default_dom" ]]; then
-            read -rp "请输入主证书域名 [直接回车复用直连子域名: ${default_dom}]: " in_dom
+            read -rp "请输入主证书域名 [直接回车复用: ${default_dom}]: " in_dom
             target_domain="${in_dom:-$default_dom}"
         else
             read -rp "请输入要签发证书的域名 (如 us1-dir.yourdomain.com): " target_domain
@@ -297,9 +347,13 @@ setup_tls_certificate() {
     else
         local prev_extra extra_csv=""
         prev_extra=$(state_get "cert_extra_domains" "")
+        # 若调用方传入了需要额外覆盖的域名 (如 xxx-cdn) 且主域名未覆盖，自动合并到默认 SAN 列表
+        if [[ -n "$required_domain" ]] && ! domain_matches_san_list "$required_domain" "${target_domain},${prev_extra}"; then
+            prev_extra="${prev_extra:+${prev_extra},}${required_domain}"
+        fi
         if [[ "$target_domain" != \** ]]; then
-            echo -e "${YELLOW}💡 提示: 如未来计划在本机同时启用 VLESS-XHTTP (小黄云 CDN)，可现在附带签入 CDN 子域名实现一证通吃。${NC}"
-            read -rp "可选：附加 SAN 域名 (逗号分隔，如 us1-cdn.yourdomain.com；直接回车跳过${prev_extra:+，原值: $prev_extra}): " extra_csv
+            echo -e "${YELLOW}💡 提示: 如本机同时启用 Hysteria2 (灰云直连) 与 VLESS-XHTTP (小黄云 CDN)，在此附带第二个域名即可一证通吃。${NC}"
+            read -rp "可选：附加 SAN 域名 (逗号分隔；直接回车${prev_extra:+默认: $prev_extra}${prev_extra:-跳过}): " extra_csv
             extra_csv=$(printf '%s' "${extra_csv:-$prev_extra}" | tr -d '[:space:]')
         fi
         issue_cert_cloudflare_dns01 "$target_domain" "$extra_csv"
