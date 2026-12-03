@@ -90,6 +90,11 @@ generate_client_configs() {
             echo -e "    - Hysteria2 跳跃端口段: ${BOLD}${GREEN}${sg_hy2_hop}/udp${NC}"
         fi
     fi
+    if [[ "$(state_get xhttp_enabled false)" == "true" ]]; then
+        local sg_xh_port
+        sg_xh_port=$(state_get "xhttp_port" "8443")
+        echo -e "    - VLESS-XHTTP 端口: ${BOLD}${GREEN}${sg_xh_port}/tcp${NC}"
+    fi
     echo ""
     echo -e " 2. ${BOLD}免密 SSH 登录测试 (千万别关当前窗口！)${NC}："
     echo -e "    请保持当前终端窗口打开，在本地另开新终端执行："
@@ -408,6 +413,27 @@ run_node_diagnostics() {
                     msg_ok "nftables UDP 端口跳跃已激活 (${diag_hop}/udp -> :${diag_hy2_port})"
                 else
                     msg_warn "已配置端口跳跃 (${diag_hop})，但未检测到 nftables 表 inet nodewizard_hy2，请检查 nodewizard-hy2-hop.service"
+                fi
+            fi
+        fi
+
+        # VLESS-XHTTP 入站监听与 CDN 证书域名覆盖核验
+        local diag_xh_port
+        diag_xh_port=$(jq -r '.inbounds[] | select(.tag=="vless-xhttp-in") | .port // empty' /usr/local/etc/xray/config.json 2>/dev/null || echo "")
+        if [[ -n "$diag_xh_port" ]]; then
+            local diag_xh_mode diag_xh_host
+            diag_xh_mode=$(state_get "xhttp_mode" "cdn")
+            diag_xh_host=$(state_get "xhttp_host" "")
+            if ss -tlnp 2>/dev/null | grep -qE ":${diag_xh_port}[[:space:]].*xray"; then
+                msg_ok "Xray VLESS-XHTTP 正在监听 ${diag_xh_port}/tcp (模式: ${diag_xh_mode}${diag_xh_host:+ | Host: ${diag_xh_host}})"
+            else
+                msg_warn "配置包含 vless-xhttp-in (${diag_xh_port}/tcp)，但未检测到 TCP 监听，请检查日志！"
+            fi
+            if [[ "$diag_xh_mode" == "cdn" && -n "$diag_xh_host" ]]; then
+                if cert_covers_domain "$diag_xh_host"; then
+                    msg_ok "TLS 真证书 SAN 已覆盖 XHTTP-CDN 域名 (${diag_xh_host})，满足 Cloudflare Full (strict)"
+                else
+                    msg_warn "当前 TLS 证书未覆盖 XHTTP-CDN 域名 (${diag_xh_host})，Cloudflare Full (strict) 回源将报 526！请运行 nw cert 合并签发。"
                 fi
             fi
         fi

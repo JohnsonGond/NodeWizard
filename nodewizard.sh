@@ -41,8 +41,8 @@ msg_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 msg_err()  { echo -e "${RED}[ERR ]${NC} $*"; }
 msg_step() { echo -e "\n${BOLD}${BLUE}==>${NC} ${BOLD}$*${NC}"; }
 
-NW_VERSION="v2.7.0"
-NW_UPDATED="2026-12-02"
+NW_VERSION="v2.7.5"
+NW_UPDATED="2026-12-03"
 XRAY_CLASSIC_VER="v26.7.28"
 DEFAULT_SAFE_USER="safeuser"
 SCRIPT_URL="https://raw.githubusercontent.com/JohnsonGond/NodeWizard/main/nodewizard.sh"
@@ -864,6 +864,28 @@ audit_node_status() {
             else
                 echo -e "  Hysteria2 扩展入站: 未启用 (可运行 ${GREEN}nw hy2${NC} 一键开启)"
             fi
+
+            local xhttp_cfg_port
+            xhttp_cfg_port=$(jq -r '.inbounds[] | select(.tag=="vless-xhttp-in") | .port // empty' /usr/local/etc/xray/config.json 2>/dev/null || echo "")
+            if [[ -n "$xhttp_cfg_port" ]]; then
+                local xh_mode xh_host xh_path xh_sock_badge="" xh_mode_desc=""
+                xh_mode=$(state_get "xhttp_mode" "cdn")
+                xh_host=$(state_get "xhttp_host" "")
+                xh_path=$(state_get "xhttp_path" "/xhttp")
+                if ss -tlnp 2>/dev/null | grep -qE ":${xhttp_cfg_port}[[:space:]].*xray"; then
+                    xh_sock_badge="监听活跃 ✅"
+                else
+                    xh_sock_badge="${YELLOW}未检测到 TCP 监听${NC}"
+                fi
+                if [[ "$xh_mode" == "reality" ]]; then
+                    xh_mode_desc="Reality 直连"
+                else
+                    xh_mode_desc="Cloudflare CDN 急救 | Host: ${CYAN}${xh_host:-未设置}${NC}"
+                fi
+                echo -e "  VLESS-XHTTP 入站  : ${BOLD}${GREEN}已启用${NC} (${BOLD}${xhttp_cfg_port}/tcp${NC} | ${xh_mode_desc} | Path: ${xh_path} | ${xh_sock_badge})"
+            else
+                echo -e "  VLESS-XHTTP 入站  : 未启用 (可运行 ${GREEN}nw xhttp${NC} 一键开启 CDN 保底通道)"
+            fi
         fi
     else
         echo -e "  Xray 服务状态     : ${YELLOW}未安装或未运行${NC}"
@@ -954,6 +976,28 @@ render_client_configs() {
         hy2_en="false"
     fi
 
+    # 读取可选 VLESS-XHTTP 入站配置 (v2.7.5)
+    local xhttp_en xhttp_mode xhttp_port xhttp_host xhttp_path xhttp_uri=""
+    xhttp_en=$(state_get "xhttp_enabled" "false")
+    xhttp_mode=$(state_get "xhttp_mode" "cdn")
+    xhttp_port=$(state_get "xhttp_port" "8443")
+    xhttp_host=$(state_get "xhttp_host" "")
+    xhttp_path=$(state_get "xhttp_path" "/xhttp")
+    [[ "$xhttp_path" != /* ]] && xhttp_path="/${xhttp_path}"
+    if [[ "$xhttp_en" == "true" ]]; then
+        local xh_path_enc xh_tag_enc
+        xh_path_enc=$(url_encode "$xhttp_path")
+        if [[ "$xhttp_mode" == "reality" ]]; then
+            xh_tag_enc=$(url_encode "${node_alias} [XHTTP-Reality]")
+            xhttp_uri="vless://${uuid}@${domain_dir}:${xhttp_port}?encryption=none&security=reality&sni=${sni}&fp=chrome&pbk=${pub_key}&sid=${short_id}${pqc_uri_param}&type=xhttp&path=${xh_path_enc}&mode=stream-one#${xh_tag_enc}"
+        elif [[ -n "$xhttp_host" ]]; then
+            xh_tag_enc=$(url_encode "${node_alias} [XHTTP-CDN]")
+            xhttp_uri="vless://${uuid}@${xhttp_host}:${xhttp_port}?encryption=none&security=tls&sni=${xhttp_host}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&host=${xhttp_host}&path=${xh_path_enc}&mode=packet-up#${xh_tag_enc}"
+        else
+            xhttp_en="false"
+        fi
+    fi
+
     echo ""
     echo "=========================================================================="
     echo -e "         ${BOLD}${GREEN}${header_title}${NC}"
@@ -978,8 +1022,15 @@ render_client_configs() {
     if [[ "$hy2_en" == "true" ]]; then
         echo -e "  Hysteria2 扩展入站: ${BOLD}${GREEN}${hy2_port}/udp${NC} (SNI: ${CYAN}${hy2_sni}${NC}${hy2_hop:+ | 端口跳跃: ${hy2_hop}}${hy2_obfs:+ | Salamander 混淆} | 真 CA 严格校验证书)"
     fi
+    if [[ "$xhttp_en" == "true" ]]; then
+        if [[ "$xhttp_mode" == "reality" ]]; then
+            echo -e "  VLESS-XHTTP 入站  : ${BOLD}${GREEN}${xhttp_port}/tcp${NC} (Reality 直连备用 | Path: ${xhttp_path})"
+        else
+            echo -e "  VLESS-XHTTP 入站  : ${BOLD}${GREEN}${xhttp_port}/tcp${NC} (Cloudflare CDN 急救 | Host: ${CYAN}${xhttp_host}${NC} | Path: ${xhttp_path} | Full strict)"
+        fi
+    fi
     if [[ "$show_ssh_meta" == "true" ]]; then
-        echo -e "  全局快捷启动命令  : ${BOLD}${GREEN}nw${NC} / ${BOLD}${GREEN}nodewiz${NC} (status / link / cert / hy2 / domain / test / log / ban / patch / upgrade / update)"
+        echo -e "  全局快捷启动命令  : ${BOLD}${GREEN}nw${NC} / ${BOLD}${GREEN}nodewiz${NC} (status / link / cert / hy2 / xhttp / domain / test / log / ban / patch / upgrade / update)"
         echo -e "  核心安全防线      : ${BOLD}UFW 白名单 / Fail2ban / Geolocation黑洞 / WARP兜底 / BBR / MPTCP封堵${NC}"
     fi
     echo "=========================================================================="
@@ -1071,6 +1122,54 @@ EOF
         echo "    skip-cert-verify: false"
     fi
 
+    if [[ "$xhttp_en" == "true" ]]; then
+        if [[ "$xhttp_mode" == "reality" ]]; then
+            cat <<EOF
+
+  # ================= 模式 4: VLESS + XHTTP (Reality 直连备用) =================
+  - name: "${node_alias} [XHTTP-Reality]"
+    type: vless
+    server: ${domain_dir}
+    port: ${xhttp_port}
+    uuid: ${uuid}
+    network: xhttp
+    tls: true
+    udp: true
+    servername: ${sni}
+    reality-opts:
+      public-key: ${pub_key}
+      short-id: ${short_id}${pqc_yaml_line}
+    client-fingerprint: chrome
+    xhttp-opts:
+      path: "${xhttp_path}"
+      mode: stream-one
+EOF
+        else
+            cat <<EOF
+
+  # ================= 模式 4: VLESS + XHTTP (Cloudflare CDN 急救保底) =================
+  - name: "${node_alias} [XHTTP-CDN]"
+    type: vless
+    server: ${xhttp_host}
+    port: ${xhttp_port}
+    uuid: ${uuid}
+    network: xhttp
+    tls: true
+    udp: true
+    alpn:
+      - h2
+      - http/1.1
+    servername: ${xhttp_host}
+    skip-cert-verify: false
+    client-fingerprint: chrome
+    xhttp-opts:
+      path: "${xhttp_path}"
+      host: "${xhttp_host}"
+      mode: packet-up
+EOF
+        fi
+    fi
+
     echo -e "\n${BOLD}${BLUE}【2. Sub-Store / Shadowrocket / 通用一键导入链接】${NC}"
     echo -e "* 直连模式 (VLESS-Reality)："
     echo -e "${CYAN}${dir_uri}${NC}"
@@ -1080,6 +1179,14 @@ EOF
         echo -e "* Hysteria2 高速直连模式 (UDP/QUIC)："
         echo -e "${CYAN}${hy2_uri}${NC}"
     fi
+    if [[ "$xhttp_en" == "true" && -n "$xhttp_uri" ]]; then
+        if [[ "$xhttp_mode" == "reality" ]]; then
+            echo -e "* VLESS-XHTTP 备用直连模式 (Reality)："
+        else
+            echo -e "* VLESS-XHTTP 急救保底模式 (Cloudflare CDN)："
+        fi
+        echo -e "${CYAN}${xhttp_uri}${NC}"
+    fi
 
     if [[ "$show_qr" == "true" ]]; then
         if command -v qrencode >/dev/null 2>&1; then
@@ -1088,6 +1195,10 @@ EOF
             if [[ "$hy2_en" == "true" && -n "$hy2_uri" ]]; then
                 echo -e "\n${BOLD}${BLUE}【4. 手机客户端扫码导入二维码 (Hysteria2 高速模式)】${NC}"
                 qrencode -t ANSIUTF8 -m 2 "$hy2_uri" 2>/dev/null || true
+            fi
+            if [[ "$xhttp_en" == "true" && -n "$xhttp_uri" ]]; then
+                echo -e "\n${BOLD}${BLUE}【5. 手机客户端扫码导入二维码 (VLESS-XHTTP 模式)】${NC}"
+                qrencode -t ANSIUTF8 -m 2 "$xhttp_uri" 2>/dev/null || true
             fi
         else
             msg_warn "未安装 qrencode，无法生成终端二维码 (可执行 apt install -y qrencode)。"
@@ -1161,6 +1272,26 @@ view_client_configs() {
                     hy2_qr_uri="hysteria2://${hy2_pass_enc}@${hy2_sni}:${hy2_port}/?${hy2_qs}#${hy2_tag_enc}"
                     echo -e "\n${BOLD}${BLUE}【手机客户端扫码导入二维码 (Hysteria2 高速模式)】${NC}"
                     qrencode -t ANSIUTF8 -m 2 "$hy2_qr_uri" 2>/dev/null || true
+                fi
+
+                local xh_en xh_mode xh_port xh_host xh_path xh_path_enc xh_qr_uri=""
+                xh_en=$(state_get "xhttp_enabled" "false")
+                if [[ "$xh_en" == "true" ]]; then
+                    xh_mode=$(state_get "xhttp_mode" "cdn")
+                    xh_port=$(state_get "xhttp_port" "8443")
+                    xh_host=$(state_get "xhttp_host" "")
+                    xh_path=$(state_get "xhttp_path" "/xhttp")
+                    [[ "$xh_path" != /* ]] && xh_path="/${xh_path}"
+                    xh_path_enc=$(url_encode "$xh_path")
+                    if [[ "$xh_mode" == "reality" ]]; then
+                        xh_qr_uri="vless://${uuid}@${domain_dir}:${xh_port}?encryption=none&security=reality&sni=${sni}&fp=chrome&pbk=${pub_key}&sid=${short_id}${pqc_p}&type=xhttp&path=${xh_path_enc}&mode=stream-one#$(url_encode "${node_alias} [XHTTP-Reality]")"
+                    elif [[ -n "$xh_host" ]]; then
+                        xh_qr_uri="vless://${uuid}@${xh_host}:${xh_port}?encryption=none&security=tls&sni=${xh_host}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&host=${xh_host}&path=${xh_path_enc}&mode=packet-up#$(url_encode "${node_alias} [XHTTP-CDN]")"
+                    fi
+                    if [[ -n "$xh_qr_uri" ]]; then
+                        echo -e "\n${BOLD}${BLUE}【手机客户端扫码导入二维码 (VLESS-XHTTP 模式)】${NC}"
+                        qrencode -t ANSIUTF8 -m 2 "$xh_qr_uri" 2>/dev/null || true
+                    fi
                 fi
                 read -rp "按回车键返回主菜单..." _
             fi
@@ -1902,6 +2033,43 @@ get_cert_issuer() {
     fi
 }
 
+# 检查给定 SAN 列表 (逗号分隔，支持 *.domain 泛域名) 是否覆盖目标域名
+domain_matches_san_list() {
+    local target="${1,,}"
+    local san_csv="${2,,}"
+    [[ -n "$target" && -n "$san_csv" ]] || return 1
+
+    local IFS=','
+    local entry
+    for entry in $san_csv; do
+        entry=$(printf '%s' "$entry" | tr -d '[:space:]')
+        [[ -z "$entry" ]] && continue
+        if [[ "$entry" == "$target" ]]; then
+            return 0
+        fi
+        # RFC 6125 单级通配符匹配: *.example.com 匹配 a.example.com，不匹配 a.b.example.com 或 example.com
+        if [[ "$entry" == \*.* ]]; then
+            local suffix="${entry#\*.}"
+            if [[ "$target" == *."$suffix" ]]; then
+                local prefix="${target%."$suffix"}"
+                if [[ -n "$prefix" && "$prefix" != *.* ]]; then
+                    return 0
+                fi
+            fi
+        fi
+    done
+    return 1
+}
+
+cert_covers_domain() {
+    local target="$1"
+    has_valid_tls_cert || return 1
+    local sans primary
+    sans=$(get_cert_san_list)
+    primary=$(get_cert_primary_domain)
+    domain_matches_san_list "$target" "${sans}${sans:+,}${primary}"
+}
+
 ensure_cert_permissions() {
     getent group xray >/dev/null 2>&1 || groupadd -r xray 2>/dev/null || true
     mkdir -p "$CERT_DIR"
@@ -2014,8 +2182,10 @@ issue_cert_cloudflare_dns01() {
     msg_info "正在通过 Cloudflare DNS-01 签发 Let's Encrypt ECDSA 真证书 (${primary_domain}${extra_domains_csv:+, $extra_domains_csv})..."
     init_tmp_dir
     local acme_log="${NW_TMP_DIR}/acme_dns01.log"
+    local -a force_args=()
+    [[ -d "/root/.acme.sh/${primary_domain}_ecc" ]] && force_args+=("--force")
     local acme_rc=0
-    CF_Token="$cf_token" "$ACME_BIN" --issue --dns dns_cf --server letsencrypt --keylength ec-256 "${domain_args[@]}" >"$acme_log" 2>&1 || acme_rc=$?
+    CF_Token="$cf_token" "$ACME_BIN" --issue --dns dns_cf --server letsencrypt --keylength ec-256 "${domain_args[@]}" "${force_args[@]}" >"$acme_log" 2>&1 || acme_rc=$?
     chmod 600 /root/.acme.sh/account.conf 2>/dev/null || true
     if [[ "$acme_rc" -eq 0 ]]; then
         if install_issued_cert_to_xray "$primary_domain"; then
@@ -2059,8 +2229,10 @@ issue_cert_http01() {
     echo -e "${YELLOW}>> 请确保 ${primary_domain} 的 A 记录已指向 ${SERVER_IP} 且 Cloudflare 为灰云 (DNS only)。${NC}"
     init_tmp_dir
     local acme_log="${NW_TMP_DIR}/acme_http01.log"
+    local -a force_args=()
+    [[ -d "/root/.acme.sh/${primary_domain}_ecc" ]] && force_args+=("--force")
     local rc=0
-    "$ACME_BIN" --issue --standalone --server letsencrypt --keylength ec-256 -d "$primary_domain" >"$acme_log" 2>&1 || rc=$?
+    "$ACME_BIN" --issue --standalone --server letsencrypt --keylength ec-256 -d "$primary_domain" "${force_args[@]}" >"$acme_log" 2>&1 || rc=$?
 
     if [[ "$ufw_temp_opened" == "true" ]]; then
         ufw delete allow 80/tcp >/dev/null 2>&1 || true
@@ -2084,23 +2256,30 @@ issue_cert_http01() {
 # 交互式签发/配置真证书向导 (可被 Hysteria2 / XHTTP 模块或 nw cert 直接调用)
 setup_tls_certificate() {
     local force_reissue="${1:-false}"
+    local required_domain="${2:-}"
 
     if [[ "$force_reissue" != "true" ]] && has_valid_tls_cert; then
         local cur_dom cur_sans cur_days
         cur_dom=$(get_cert_primary_domain)
         cur_sans=$(get_cert_san_list)
         cur_days=$(get_cert_days_left)
-        echo ""
-        msg_ok "检测到已有有效 TLS 真证书: ${BOLD}${GREEN}${cur_dom}${NC} (SAN: ${cur_sans:-$cur_dom} | 剩余 ${cur_days:-?} 天)"
-        read -rp "是否直接复用现有证书？[Y/n] (默认 Y): " reuse_cert
-        reuse_cert=${reuse_cert:-Y}
-        if [[ "$reuse_cert" =~ ^[Yy]$ ]]; then
-            ensure_cert_permissions
-            return 0
+        if [[ -z "$required_domain" ]] || cert_covers_domain "$required_domain"; then
+            echo ""
+            msg_ok "检测到已有有效 TLS 真证书: ${BOLD}${GREEN}${cur_dom}${NC} (SAN: ${cur_sans:-$cur_dom} | 剩余 ${cur_days:-?} 天${required_domain:+ | 已覆盖 ${required_domain} ✅})"
+            read -rp "是否直接复用现有证书？[Y/n] (默认 Y): " reuse_cert
+            reuse_cert=${reuse_cert:-Y}
+            if [[ "$reuse_cert" =~ ^[Yy]$ ]]; then
+                ensure_cert_permissions
+                return 0
+            fi
+        else
+            echo ""
+            msg_warn "现有 TLS 证书 (${cur_sans:-$cur_dom}) 尚未覆盖 ${BOLD}${CYAN}${required_domain}${NC}！"
+            echo -e "${YELLOW}💡 建议直接按默认选项通过 Cloudflare API DNS-01 合并签入，让现有 Hysteria2 与新 CDN 域名共享同一张真证书。${NC}"
         fi
     fi
 
-    # 默认优先带出已持久化的直连域名 (若是纯 IP 则留空提示输入)
+    # 默认优先带出已持久化的证书主域名或直连域名 (若是纯 IP 则尝试 required_domain)
     local saved_cert_dom saved_dir_dom default_dom=""
     saved_cert_dom=$(state_get "cert_domain" "")
     saved_dir_dom=$(state_get "domain_dir" "")
@@ -2108,6 +2287,8 @@ setup_tls_certificate() {
         default_dom="$saved_cert_dom"
     elif [[ -n "$saved_dir_dom" ]] && ! is_valid_ipv4 "$saved_dir_dom"; then
         default_dom="$saved_dir_dom"
+    elif [[ -n "$required_domain" ]]; then
+        default_dom="$required_domain"
     fi
 
     echo ""
@@ -2123,7 +2304,7 @@ setup_tls_certificate() {
     local target_domain=""
     while true; do
         if [[ -n "$default_dom" ]]; then
-            read -rp "请输入主证书域名 [直接回车复用直连子域名: ${default_dom}]: " in_dom
+            read -rp "请输入主证书域名 [直接回车复用: ${default_dom}]: " in_dom
             target_domain="${in_dom:-$default_dom}"
         else
             read -rp "请输入要签发证书的域名 (如 us1-dir.yourdomain.com): " target_domain
@@ -2145,9 +2326,13 @@ setup_tls_certificate() {
     else
         local prev_extra extra_csv=""
         prev_extra=$(state_get "cert_extra_domains" "")
+        # 若调用方传入了需要额外覆盖的域名 (如 xxx-cdn) 且主域名未覆盖，自动合并到默认 SAN 列表
+        if [[ -n "$required_domain" ]] && ! domain_matches_san_list "$required_domain" "${target_domain},${prev_extra}"; then
+            prev_extra="${prev_extra:+${prev_extra},}${required_domain}"
+        fi
         if [[ "$target_domain" != \** ]]; then
-            echo -e "${YELLOW}💡 提示: 如未来计划在本机同时启用 VLESS-XHTTP (小黄云 CDN)，可现在附带签入 CDN 子域名实现一证通吃。${NC}"
-            read -rp "可选：附加 SAN 域名 (逗号分隔，如 us1-cdn.yourdomain.com；直接回车跳过${prev_extra:+，原值: $prev_extra}): " extra_csv
+            echo -e "${YELLOW}💡 提示: 如本机同时启用 Hysteria2 (灰云直连) 与 VLESS-XHTTP (小黄云 CDN)，在此附带第二个域名即可一证通吃。${NC}"
+            read -rp "可选：附加 SAN 域名 (逗号分隔；直接回车${prev_extra:+默认: $prev_extra}${prev_extra:-跳过}): " extra_csv
             extra_csv=$(printf '%s' "${extra_csv:-$prev_extra}" | tr -d '[:space:]')
         fi
         issue_cert_cloudflare_dns01 "$target_domain" "$extra_csv"
@@ -2573,6 +2758,12 @@ build_xray_config_json() {
     local hy2_down_mbps="${25:-0}"
     local cert_full="${26:-$CERT_FULLCHAIN}"
     local cert_key="${27:-$CERT_PRIVKEY}"
+    # 可选 VLESS-XHTTP 入站参数 (v2.7.5: cdn 小黄云急救模式 / reality 直连模式)
+    local xhttp_enabled="${28:-false}"
+    local xhttp_mode="${29:-cdn}"
+    local xhttp_port="${30:-8443}"
+    local xhttp_host="${31:-}"
+    local xhttp_path="${32:-/xhttp}"
 
     local warp_addrs_json
     if [[ "$ipv6_strategy" == "3" && -n "$warp_v6" ]]; then
@@ -2674,6 +2865,101 @@ build_xray_config_json() {
             }]')
     fi
 
+    # 构造可选 VLESS + XHTTP 入站 JSON 对象 (支持 cdn 真证书 TLS 回源模式 与 reality 直连模式)
+    local xhttp_inbound_json="[]"
+    if [[ "$xhttp_enabled" == "true" && "$xhttp_port" != "$xray_port" ]]; then
+        [[ "$xhttp_path" != /* ]] && xhttp_path="/${xhttp_path}"
+        if [[ "$xhttp_mode" == "reality" ]]; then
+            xhttp_inbound_json=$(jq -nc \
+                --argjson xport "${xhttp_port:-8443}" \
+                --arg uuid "$vless_uuid" \
+                --arg target "$reality_target" \
+                --arg sni "$reality_sni" \
+                --arg priv "$reality_priv_key" \
+                --arg sid "$reality_short_id" \
+                --arg xpath "$xhttp_path" \
+                '[{
+                    tag: "vless-xhttp-in",
+                    port: $xport,
+                    protocol: "vless",
+                    settings: {
+                        clients: [
+                            {
+                                id: $uuid
+                            }
+                        ],
+                        decryption: "none"
+                    },
+                    streamSettings: {
+                        network: "xhttp",
+                        security: "reality",
+                        realitySettings: {
+                            show: false,
+                            target: $target,
+                            xver: 0,
+                            serverNames: [$sni],
+                            privateKey: $priv,
+                            shortIds: [$sid],
+                            minClientVer: "0.0.0"
+                        },
+                        xhttpSettings: {
+                            path: $xpath,
+                            mode: "auto"
+                        }
+                    },
+                    sniffing: {
+                        enabled: true,
+                        destOverride: ["http", "tls", "quic"]
+                    }
+                }]')
+        else
+            xhttp_inbound_json=$(jq -nc \
+                --argjson xport "${xhttp_port:-8443}" \
+                --arg uuid "$vless_uuid" \
+                --arg xhost "$xhttp_host" \
+                --arg xpath "$xhttp_path" \
+                --arg cfull "$cert_full" \
+                --arg ckey "$cert_key" \
+                '[{
+                    tag: "vless-xhttp-in",
+                    port: $xport,
+                    protocol: "vless",
+                    settings: {
+                        clients: [
+                            {
+                                id: $uuid
+                            }
+                        ],
+                        decryption: "none"
+                    },
+                    streamSettings: {
+                        network: "xhttp",
+                        security: "tls",
+                        tlsSettings: {
+                            alpn: ["h2", "http/1.1"],
+                            certificates: [
+                                {
+                                    certificateFile: $cfull,
+                                    keyFile: $ckey
+                                }
+                            ]
+                        },
+                        xhttpSettings: (
+                            {
+                                path: $xpath,
+                                mode: "auto"
+                            }
+                            + (if ($xhost | length) > 0 then { host: $xhost } else {} end)
+                        )
+                    },
+                    sniffing: {
+                        enabled: true,
+                        destOverride: ["http", "tls", "quic"]
+                    }
+                }]')
+        fi
+    fi
+
     jq -n \
         --arg access_log "$access_log_val" \
         --arg dns_qs "$dns_query_strat" \
@@ -2694,6 +2980,7 @@ build_xray_config_json() {
         --arg v6_out "$v6_outbound" \
         --arg w_or_d "$warp_or_direct" \
         --argjson hy2_in "$hy2_inbound_json" \
+        --argjson xhttp_in "$xhttp_inbound_json" \
         '{
             log: {
                 access: $access_log,
@@ -2745,6 +3032,7 @@ build_xray_config_json() {
                     }
                 ]
                 + $hy2_in
+                + $xhttp_in
             ),
             outbounds: (
                 [
@@ -3254,6 +3542,28 @@ PYEOF
         fi
     fi
 
+    # 读取持久化 VLESS-XHTTP 入站状态 (支持 cdn 真证书回源 / reality 直连双模式)
+    local xhttp_en xhttp_mode xhttp_port xhttp_host xhttp_path
+    xhttp_en=$(state_get "xhttp_enabled" "false")
+    xhttp_mode=$(state_get "xhttp_mode" "cdn")
+    xhttp_port=$(state_get "xhttp_port" "8443")
+    xhttp_host=$(state_get "xhttp_host" "")
+    xhttp_path=$(state_get "xhttp_path" "/xhttp")
+
+    if [[ "$xhttp_en" == "true" ]]; then
+        if [[ "$xhttp_port" == "$XRAY_PORT" ]]; then
+            msg_warn "VLESS-XHTTP 端口 (${xhttp_port}/tcp) 与主力 VLESS-Reality 端口冲突，本次暂跳过 XHTTP 入站。"
+            xhttp_en="false"
+        elif [[ "$xhttp_mode" != "reality" ]]; then
+            if ! has_valid_tls_cert || [[ -z "$xhttp_host" ]]; then
+                msg_warn "VLESS-XHTTP (CDN 模式) 处于开启状态但未检测到有效 TLS 证书或 CDN 域名，本次暂跳过以免 Xray 启动失败。"
+                xhttp_en="false"
+            else
+                ensure_cert_permissions
+            fi
+        fi
+    fi
+
     init_tmp_dir
     local tmp_cfg="${NW_TMP_DIR}/xray_config.json"
     if ! build_xray_config_json \
@@ -3262,6 +3572,7 @@ PYEOF
         "$freedom_dom_strat" "$has_warp" "$warp_priv" "$warp_v4" "$warp_v6" \
         "$warp_peer_pub" "$warp_endpoint" "$warp_reserved" "$warp_dom_strat" "${IPV6_STRATEGY:-1}" \
         "$hy2_en" "$hy2_port" "$hy2_pass" "$hy2_obfs" "$hy2_up" "$hy2_down" "$CERT_FULLCHAIN" "$CERT_PRIVKEY" \
+        "$xhttp_en" "$xhttp_mode" "$xhttp_port" "$xhttp_host" "$xhttp_path" \
         || ! jq empty "$tmp_cfg" >/dev/null 2>&1; then
         msg_err "jq 生成 Xray 配置文件失败！已保留原有生产配置。"
         return 1
@@ -3276,6 +3587,9 @@ PYEOF
         ufw allow "${XRAY_PORT}/tcp" comment 'Xray Reality Port' >/dev/null 2>&1 || true
         if [[ "$hy2_en" == "true" ]]; then
             ufw allow "${hy2_port}/udp" comment 'Xray Hysteria2 Port' >/dev/null 2>&1 || true
+        fi
+        if [[ "$xhttp_en" == "true" ]]; then
+            ufw allow "${xhttp_port}/tcp" comment 'Xray VLESS-XHTTP Port' >/dev/null 2>&1 || true
         fi
     fi
 
@@ -3316,6 +3630,7 @@ EOF
         fi
         local listen_summary="${XRAY_PORT}/tcp"
         [[ "$hy2_en" == "true" ]] && listen_summary="${listen_summary} + Hysteria2 ${hy2_port}/udp"
+        [[ "$xhttp_en" == "true" ]] && listen_summary="${listen_summary} + XHTTP ${xhttp_port}/tcp"
         [[ "$run_mode" != "silent" ]] && msg_ok "Xray 核心已成功启动并设置为开机自启！(监听: ${listen_summary})"
     else
         msg_err "Xray 配置文件测试失败，请执行 xray run -test -c /usr/local/etc/xray/config.json 排查。"
@@ -3643,15 +3958,217 @@ manage_hysteria2_menu() {
     done
 }
 
-# 主菜单 [9] 多协议扩展与真证书管理聚合入口 (后续 v2.7.5 VLESS-XHTTP 也将挂载于此)
+# 交互式启用/重配 VLESS + XHTTP 入站 (支持 Cloudflare CDN 急救保底 / Reality 备用)
+configure_xhttp_interactive() {
+    local call_mode="${1:-menu}"
+    if [[ ! -f /usr/local/etc/xray/config.json ]]; then
+        msg_err "尚未部署 Xray 核心，请先在主菜单选择 [1] 或 [4] 完成基础 Xray 部署。"
+        [[ "$call_mode" != "deploy" ]] && read -rp "按回车键返回..." _
+        return 1
+    fi
+
+    local main_port cur_mode cur_port cur_host cur_path
+    main_port=$(jq -r '.inbounds[0].port // 443' /usr/local/etc/xray/config.json 2>/dev/null || state_get "xray_port" "443")
+    cur_mode=$(state_get "xhttp_mode" "cdn")
+    cur_port=$(state_get "xhttp_port" "8443")
+    cur_host=$(state_get "xhttp_host" "")
+    cur_path=$(state_get "xhttp_path" "")
+
+    echo ""
+    echo -e "${BOLD}${CYAN}🌐【VLESS + XHTTP (SplitHTTP) 模式选择】${NC}"
+    echo -e "  ${BOLD}[1]${NC} ${GREEN}☁️ Cloudflare CDN 急救保底模式 (TLS 真证书 + 小黄云) [推荐]${NC}"
+    echo -e "      * 绑定独立小黄云子域名 (如 us1-cdn.yourdomain.com)，默认 8443/tcp (CF 原生 HTTPS 代理端口，免 Origin Rules)"
+    echo -e "      * 即使 VPS 原生 IP 被阻断，仍可通过 Cloudflare CDN 回源急救连回，严格 Full (strict) 校验"
+    echo -e "  ${BOLD}[2]${NC} ${CYAN}🛡️ XHTTP + Reality 直连备用模式 [免域名/免证书]${NC}"
+    echo -e "      * 直接复用现有 Reality 密钥对与灰云直连域名，作为 TCP-Vision 之外的 HTTP/2 传输备用通道"
+    echo ""
+    local def_mopt="1"
+    [[ "$cur_mode" == "reality" ]] && def_mopt="2"
+    read -rp "请选择 XHTTP 运行模式 [1-2] (默认 ${def_mopt}): " xh_mopt
+    xh_mopt=${xh_mopt:-$def_mopt}
+
+    local new_mode="cdn"
+    [[ "$xh_mopt" == "2" ]] && new_mode="reality"
+
+    local new_host=""
+    if [[ "$new_mode" == "cdn" ]]; then
+        # 智能推导建议的 CDN 子域名 (若直连域名形如 xxx-dir.domain.com，自动建议 xxx-cdn.domain.com)
+        local def_host="$cur_host"
+        if [[ -z "$def_host" ]]; then
+            local saved_dir
+            saved_dir=$(state_get "domain_dir" "")
+            if [[ "$saved_dir" == *-dir.* ]]; then
+                def_host="${saved_dir/-dir./-cdn.}"
+            fi
+        fi
+
+        echo ""
+        echo -e "${YELLOW}💡 重要提醒: 请使用【独立子域名】开启 Cloudflare 小黄云 (Proxied)，切勿把原直连子域名 (xxx-dir) 改成小黄云！${NC}"
+        while true; do
+            if [[ -n "$def_host" ]]; then
+                read -rp "请输入用于 Cloudflare CDN 回源的子域名 [直接回车默认: ${def_host}]: " in_xhost
+                new_host="${in_xhost:-$def_host}"
+            else
+                read -rp "请输入用于 Cloudflare CDN 回源的子域名 (如 us1-cdn.yourdomain.com): " new_host
+            fi
+            new_host=$(printf '%s' "$new_host" | tr -d '[:space:]')
+            if [[ -z "$new_host" ]] || is_valid_ipv4 "$new_host" || ! [[ "$new_host" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+                msg_warn "请输入合法的 CDN 子域名 (不能为纯 IP 或泛域名)。"
+                continue
+            fi
+            break
+        done
+
+        # 自动检查现有真证书 SAN / 泛域名是否覆盖该 CDN 域名；若未覆盖则引导 DNS-01 一证通吃合并签发
+        if ! setup_tls_certificate "false" "$new_host"; then
+            msg_err "未获得覆盖 ${new_host} 的有效 TLS 真证书，已中止启用 VLESS-XHTTP (CDN 模式)。"
+            read -rp "按回车键继续..." _
+            return 1
+        fi
+    fi
+
+    # 监听端口校验 (默认 8443，必须与主力 VLESS-Reality 端口错开)
+    local def_xport="$cur_port"
+    [[ "$def_xport" == "$main_port" ]] && def_xport="8443"
+    local new_port=""
+    echo ""
+    if [[ "$new_mode" == "cdn" ]]; then
+        echo -e "${YELLOW}💡 Cloudflare 免 Origin Rules 原生支持的 HTTPS 端口: ${CYAN}2053 / 2083 / 2087 / 2096 / 8443${NC}${YELLOW} (推荐保持 8443)${NC}"
+    fi
+    while true; do
+        read -rp "请输入 VLESS-XHTTP 监听 TCP 端口 [直接回车默认 ${def_xport}，不可与主力端口 ${main_port} 相同]: " in_xport
+        new_port="${in_xport:-$def_xport}"
+        if ! [[ "$new_port" =~ ^[0-9]+$ ]] || (( new_port < 1 || new_port > 65535 )); then
+            msg_warn "端口号无效，请输入 1-65535。"
+            continue
+        fi
+        if [[ "$new_port" == "$main_port" ]]; then
+            msg_warn "端口 ${new_port}/tcp 已被主力 VLESS-Reality 占用，请换一个独立端口 (如 8443)！"
+            continue
+        fi
+        break
+    done
+
+    # 随机高熵 Path (默认保留已有 Path，首次自动生成防扫描路径)
+    local def_path="$cur_path"
+    [[ -z "$def_path" ]] && def_path="/$(openssl rand -hex 6)"
+    read -rp "请输入 XHTTP 伪装路径 Path [直接回车默认 ${def_path}]: " in_xpath
+    local new_path="${in_xpath:-$def_path}"
+    new_path=$(printf '%s' "$new_path" | tr -d '[:space:]')
+    [[ "$new_path" != /* ]] && new_path="/${new_path}"
+
+    # 持久化配置并热应用
+    state_set "xhttp_enabled" "true"
+    state_set "xhttp_mode" "$new_mode"
+    state_set "xhttp_port" "$new_port"
+    state_set "xhttp_host" "$new_host"
+    state_set "xhttp_path" "$new_path"
+
+    # 若端口变更则清理旧 UFW TCP 规则
+    if [[ "$cur_port" != "$new_port" && "$cur_port" != "$main_port" ]] && command -v ufw >/dev/null 2>&1; then
+        ufw delete allow "${cur_port}/tcp" >/dev/null 2>&1 || true
+    fi
+
+    msg_info "正在通过纯 jq 热更新 Xray 配置并启动 VLESS-XHTTP 入站..."
+    IPV6_STRATEGY="" REALITY_TARGET="" REALITY_SNI="" setup_xray_and_warp "migrate"
+    echo ""
+    msg_ok "VLESS + XHTTP 入站已上线！(监听: ${new_port}/tcp | 模式: ${new_mode} | Path: ${new_path})"
+    echo -e "${YELLOW}⚠️ 上线核验提醒：${NC}"
+    echo -e "   1. 请在云服务商安全组放行 ${BOLD}${GREEN}${new_port}/tcp${NC}。"
+    if [[ "$new_mode" == "cdn" ]]; then
+        echo -e "   2. Cloudflare DNS: 为 ${BOLD}${CYAN}${new_host}${NC} 添加 A 记录指向 ${SERVER_IP} 并开启 ${BOLD}${YELLOW}小黄云 (Proxied)${NC}。"
+        echo -e "   3. Cloudflare SSL/TLS: 加密模式保持 ${BOLD}${GREEN}Full (strict)${NC} (完全严格)，切勿使用 Flexible。"
+        echo -e "   4. 提示: 客户端默认直连 ${new_host}:${new_port} (Cloudflare 原生支持 8443)，无需额外配置 Origin Rules。"
+    fi
+    if [[ "$call_mode" == "menu" ]]; then
+        read -rp "按回车键查看最新客户端配置，或输入 n 返回: " show_lnk
+        if [[ ! "$show_lnk" =~ ^[Nn]$ ]]; then
+            view_client_configs "menu"
+        fi
+    fi
+    return 0
+}
+
+# 交互式开启/配置/关闭 VLESS + XHTTP (nw xhttp)
+manage_xhttp_menu() {
+    local call_mode="${1:-menu}"
+    while true; do
+        print_banner
+        local cur_en cur_mode cur_port cur_host cur_path
+        cur_en=$(state_get "xhttp_enabled" "false")
+        cur_mode=$(state_get "xhttp_mode" "cdn")
+        cur_port=$(state_get "xhttp_port" "8443")
+        cur_host=$(state_get "xhttp_host" "")
+        cur_path=$(state_get "xhttp_path" "/xhttp")
+
+        echo -e "${BOLD}${CYAN}🌐【VLESS + XHTTP (SplitHTTP) 扩展入站管理中心】${NC}\n"
+        if [[ "$cur_en" == "true" ]]; then
+            echo -e "  * 当前状态   : ${BOLD}${GREEN}已启用 (Active)${NC} (与 VLESS-Reality / Hysteria2 共享同一 Xray 进程与分流矩阵)"
+            echo -e "  * 运行模式   : $( [[ "$cur_mode" == "reality" ]] && echo -e "${CYAN}Reality 直连备用${NC}" || echo -e "${GREEN}Cloudflare CDN 急救保底 (Full strict)${NC}" )"
+            echo -e "  * 监听端口   : ${BOLD}${CYAN}${cur_port}/tcp${NC}"
+            [[ -n "$cur_host" ]] && echo -e "  * CDN 域名   : ${BOLD}${CYAN}${cur_host}${NC}"
+            echo -e "  * 请求 Path  : ${BOLD}${cur_path}${NC}"
+        else
+            echo -e "  * 当前状态   : ${YELLOW}未启用${NC}"
+            echo -e "  * 说明       : 支持 Cloudflare 小黄云 CDN 急救通道 (8443/tcp) 与 XHTTP-Reality 双模式，IP 受阻时秒切保底。"
+        fi
+        echo ""
+        echo -e "请选择操作："
+        echo -e "  ${BOLD}[1]${NC} ${GREEN}🚀 启用 / 重新配置 VLESS + XHTTP (Cloudflare CDN 急救 / Reality 备用)${NC}"
+        echo -e "  ${BOLD}[2]${NC} ${RED}🛑 关闭并清理 VLESS + XHTTP 入站与 UFW 规则 (保留 VLESS-Reality 与 Hysteria2)${NC}"
+        echo -e "  ${BOLD}[0]${NC} 返回上级菜单"
+        echo "=========================================================================="
+        read -rp "请输入选项编号 [0-2] (默认 1): " xh_opt
+        xh_opt=${xh_opt:-1}
+
+        case "$xh_opt" in
+            1)
+                configure_xhttp_interactive "$call_mode" || true
+                [[ "$call_mode" == "cli" ]] && return 0
+                ;;
+            2)
+                local old_xp main_p
+                old_xp=$(state_get "xhttp_port" "8443")
+                main_p=$(state_get "xray_port" "443")
+                if [[ "$old_xp" != "$main_p" ]] && command -v ufw >/dev/null 2>&1; then
+                    ufw delete allow "${old_xp}/tcp" >/dev/null 2>&1 || true
+                fi
+                state_set "xhttp_enabled" "false"
+                if [[ -f /usr/local/etc/xray/config.json ]]; then
+                    IPV6_STRATEGY="" REALITY_TARGET="" REALITY_SNI="" setup_xray_and_warp "silent"
+                fi
+                msg_ok "VLESS + XHTTP 入站已关闭并清理 (主力 VLESS-Reality 与 Hysteria2 保持正常运行)。"
+                sleep 2
+                [[ "$call_mode" == "cli" ]] && return 0
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                msg_warn "输入无效，请重新选择。"
+                sleep 1
+                ;;
+        esac
+    done
+}
+
+# 主菜单 [9] 多协议扩展与真证书管理聚合入口 (Hysteria2 + VLESS-XHTTP + ACME 真证书)
 manage_protocols_menu() {
     while true; do
         print_banner
-        local hy2_badge cert_badge
+        local hy2_badge xhttp_badge cert_badge
         if [[ "$(state_get hy2_enabled false)" == "true" ]]; then
             hy2_badge="${GREEN}已启用 ($(state_get hy2_port 443)/udp)${NC}"
         else
             hy2_badge="${YELLOW}未启用${NC}"
+        fi
+        if [[ "$(state_get xhttp_enabled false)" == "true" ]]; then
+            local xm xp
+            xm=$(state_get "xhttp_mode" "cdn")
+            xp=$(state_get "xhttp_port" "8443")
+            xhttp_badge="${GREEN}已启用 (${xp}/tcp | ${xm})${NC}"
+        else
+            xhttp_badge="${YELLOW}未启用${NC}"
         fi
         if has_valid_tls_cert; then
             cert_badge="${GREEN}有效 ($(get_cert_primary_domain) / 剩余 $(get_cert_days_left) 天)${NC}"
@@ -3661,17 +4178,20 @@ manage_protocols_menu() {
         echo -e "${BOLD}${CYAN}🚀【多协议扩展与 ACME 真证书管理中心 (方案 A · 纯 Xray 单核)】${NC}\n"
         echo -e "  * 主力协议 VLESS-Reality : ${BOLD}${GREEN}运行于 $(state_get xray_port 443)/tcp${NC}"
         echo -e "  * 扩展协议 Hysteria2     : ${hy2_badge}"
+        echo -e "  * 急救协议 VLESS-XHTTP   : ${xhttp_badge}"
         echo -e "  * ACME 真证书状态        : ${cert_badge}\n"
         echo -e "请选择操作："
         echo -e "  ${BOLD}[1]${NC} ${GREEN}⚡ 管理 Xray 原生 Hysteria2 (443/udp + 可选 Salamander 混淆 / 端口跳跃)${NC}"
-        echo -e "  ${BOLD}[2]${NC} ${CYAN}🔐 管理 ACME 真证书 (Cloudflare API DNS-01 首选 / HTTP-01 备用 / 自动续签)${NC}"
+        echo -e "  ${BOLD}[2]${NC} ${CYAN}🌐 管理 VLESS + XHTTP (8443/tcp Cloudflare CDN 急救通道 / Reality 备用)${NC}"
+        echo -e "  ${BOLD}[3]${NC} ${YELLOW}🔐 管理 ACME 真证书 (Cloudflare API DNS-01 首选 / HTTP-01 备用 / 自动续签)${NC}"
         echo -e "  ${BOLD}[0]${NC} 返回上级主菜单"
         echo "=========================================================================="
-        read -rp "请输入选项编号 [0-2] (默认 1): " p_opt
+        read -rp "请输入选项编号 [0-3] (默认 1): " p_opt
         p_opt=${p_opt:-1}
         case "$p_opt" in
             1) manage_hysteria2_menu "menu" ;;
-            2) manage_cert_menu "menu" ;;
+            2) manage_xhttp_menu "menu" ;;
+            3) manage_cert_menu "menu" ;;
             0) return ;;
             *) msg_warn "输入无效，请重新选择。"; sleep 1 ;;
         esac
@@ -3769,6 +4289,11 @@ generate_client_configs() {
         if [[ -n "$sg_hy2_hop" ]]; then
             echo -e "    - Hysteria2 跳跃端口段: ${BOLD}${GREEN}${sg_hy2_hop}/udp${NC}"
         fi
+    fi
+    if [[ "$(state_get xhttp_enabled false)" == "true" ]]; then
+        local sg_xh_port
+        sg_xh_port=$(state_get "xhttp_port" "8443")
+        echo -e "    - VLESS-XHTTP 端口: ${BOLD}${GREEN}${sg_xh_port}/tcp${NC}"
     fi
     echo ""
     echo -e " 2. ${BOLD}免密 SSH 登录测试 (千万别关当前窗口！)${NC}："
@@ -4092,6 +4617,27 @@ run_node_diagnostics() {
             fi
         fi
 
+        # VLESS-XHTTP 入站监听与 CDN 证书域名覆盖核验
+        local diag_xh_port
+        diag_xh_port=$(jq -r '.inbounds[] | select(.tag=="vless-xhttp-in") | .port // empty' /usr/local/etc/xray/config.json 2>/dev/null || echo "")
+        if [[ -n "$diag_xh_port" ]]; then
+            local diag_xh_mode diag_xh_host
+            diag_xh_mode=$(state_get "xhttp_mode" "cdn")
+            diag_xh_host=$(state_get "xhttp_host" "")
+            if ss -tlnp 2>/dev/null | grep -qE ":${diag_xh_port}[[:space:]].*xray"; then
+                msg_ok "Xray VLESS-XHTTP 正在监听 ${diag_xh_port}/tcp (模式: ${diag_xh_mode}${diag_xh_host:+ | Host: ${diag_xh_host}})"
+            else
+                msg_warn "配置包含 vless-xhttp-in (${diag_xh_port}/tcp)，但未检测到 TCP 监听，请检查日志！"
+            fi
+            if [[ "$diag_xh_mode" == "cdn" && -n "$diag_xh_host" ]]; then
+                if cert_covers_domain "$diag_xh_host"; then
+                    msg_ok "TLS 真证书 SAN 已覆盖 XHTTP-CDN 域名 (${diag_xh_host})，满足 Cloudflare Full (strict)"
+                else
+                    msg_warn "当前 TLS 证书未覆盖 XHTTP-CDN 域名 (${diag_xh_host})，Cloudflare Full (strict) 回源将报 526！请运行 nw cert 合并签发。"
+                fi
+            fi
+        fi
+
         if [[ -n "$x_target" ]]; then
             probe_reality_target "$x_target" || true
         fi
@@ -4254,13 +4800,14 @@ main() {
         echo -e "${BOLD}${CYAN}NodeWizard (${NW_VERSION}) 快捷命令行用法:${NC}"
         echo -e "  ${GREEN}nw${NC} / ${GREEN}nodewiz${NC}          启动交互式主菜单"
         echo -e "  ${GREEN}nw status${NC}             直接查看当前节点配置巡检看板"
-        echo -e "  ${GREEN}nw link [--qr]${NC}        提取版本自适应的 Clash Meta / VLESS / Hysteria2 节点链接 (可选 --qr 输出二维码)"
+        echo -e "  ${GREEN}nw link [--qr]${NC}        提取版本自适应的 Clash Meta / VLESS / Hysteria2 / XHTTP 链接 (可选 --qr)"
         echo -e "  ${GREEN}nw cert${NC}               ACME 真证书管理 (Cloudflare API DNS-01 首选 / HTTP-01 备用 / 自动续签)"
         echo -e "  ${GREEN}nw hy2${NC}                管理 Xray 原生 Hysteria2 (443/udp + 可选 Salamander 混淆 / 端口跳跃)"
+        echo -e "  ${GREEN}nw xhttp${NC}              管理 VLESS + XHTTP (8443/tcp Cloudflare CDN 急救通道 / Reality 备用)"
         echo -e "  ${GREEN}nw proto${NC}              打开多协议扩展与真证书聚合管理中心"
         echo -e "  ${GREEN}nw domain${NC}             配置/补录绑定域名、节点别名与 Clash 中继节点名"
         echo -e "  ${GREEN}nw patch${NC}              老机零断连基座热补丁 (同步 Fail2ban/自动安全更新/防泛洪/旧备份权限)"
-        echo -e "  ${GREEN}nw test${NC}               运行节点实时体检 (出站 IP / 证书 / Hysteria2 / 源站测速 / WARP 实测 / 安全防线)"
+        echo -e "  ${GREEN}nw test${NC}               运行节点实时体检 (出站 IP / 证书 / Hy2 / XHTTP / 源站测速 / WARP / 安全防线)"
         echo -e "  ${GREEN}nw log${NC}                查看 Xray 错误日志与 Fail2ban 封禁状态"
         echo -e "  ${GREEN}nw ban [list|unban IP]${NC}查看 Fail2ban 封禁列表或一键解封指定 IP"
         echo -e "  ${GREEN}nw upgrade [classic|latest]${NC} 热升级 Xray 核心轨道 + 老机基座热补丁 + 无损配置迁移"
@@ -4293,6 +4840,10 @@ main() {
             ;;
         hy2|hysteria|hysteria2)
             manage_hysteria2_menu "cli"
+            exit 0
+            ;;
+        xhttp|splithttp|cdn)
+            manage_xhttp_menu "cli"
             exit 0
             ;;
         proto|protocols)
@@ -4340,17 +4891,17 @@ main() {
     while true; do
         print_banner
         echo -e "当前节点定位: ${BOLD}${NODE_FLAG} ${NODE_COUNTRY} - ${NODE_CITY}${NC} (IP: ${CYAN}${SERVER_IP}${NC})"
-        echo -e "全局快捷指令: 随时输入 ${BOLD}${GREEN}nw${NC} / ${BOLD}${GREEN}nodewiz${NC} (支持 ${CYAN}status / link / cert / hy2 / domain / patch / test / log / ban / upgrade / update${NC})\n"
+        echo -e "全局快捷指令: 随时输入 ${BOLD}${GREEN}nw${NC} / ${BOLD}${GREEN}nodewiz${NC} (支持 ${CYAN}status / link / cert / hy2 / xhttp / domain / patch / test / log / ban / upgrade / update${NC})\n"
         echo -e "请选择操作模式："
         echo -e "  ${BOLD}[1]${NC} ${GREEN}🚀 一键开启 NodeWizard 全自动交付 (基座加固 + Xray + WARP + 订阅)${NC}"
         echo -e "  ${BOLD}[2]${NC} ${CYAN}🔍 巡检当前节点配置状态 (查看已配端口/用户/防火墙/BBR/证书/代理状态)${NC}"
         echo -e "  ${BOLD}[3]${NC} 🛡️ 仅执行系统安全与 SSH 端口加固 (用户/密钥/防火墙/Fail2ban)"
         echo -e "  ${BOLD}[4]${NC} ⚡ 仅安装 / 重构 Xray-Reality 核心与 WARP 路由矩阵"
-        echo -e "  ${BOLD}[5]${NC} ${YELLOW}📋 查看当前客户端节点配置与订阅链接 (Clash Meta / VLESS / Hysteria2 / 二维码)${NC}"
+        echo -e "  ${BOLD}[5]${NC} ${YELLOW}📋 查看当前客户端节点配置与订阅链接 (Clash Meta / VLESS / Hy2 / XHTTP / 二维码)${NC}"
         echo -e "  ${BOLD}[6]${NC} ${MAGENTA}🌐 IPv6 双栈治理与出站策略管理 (内核阻断/代理阻断/WARP代付/一键恢复)${NC}"
         echo -e "  ${BOLD}[7]${NC} ${BLUE}🔄 更新与维护中心 (双轨切换 / 老机热补丁 / 域名补录 / 日志开关 / 脚本更新)${NC}"
-        echo -e "  ${BOLD}[8]${NC} ${GREEN}🩺 节点实时体检、日志诊断与 Fail2ban 解封 (证书 / Hy2 / 源站 / WARP / 日志)${NC}"
-        echo -e "  ${BOLD}[9]${NC} ${CYAN}🚀 多协议扩展与 ACME 真证书管理 (Hysteria2 443/udp / Cloudflare DNS-01 证书)${NC}"
+        echo -e "  ${BOLD}[8]${NC} ${GREEN}🩺 节点实时体检、日志诊断与 Fail2ban 解封 (证书 / Hy2 / XHTTP / 源站 / WARP)${NC}"
+        echo -e "  ${BOLD}[9]${NC} ${CYAN}🚀 多协议扩展与 ACME 真证书管理 (Hysteria2 / VLESS-XHTTP CDN / 真证书)${NC}"
         echo -e "  ${BOLD}[0]${NC} 退出 NodeWizard"
         echo "=========================================================================="
         read -rp "请输入选项编号 [0-9] (默认 1): " main_opt

@@ -211,6 +211,28 @@ audit_node_status() {
             else
                 echo -e "  Hysteria2 扩展入站: 未启用 (可运行 ${GREEN}nw hy2${NC} 一键开启)"
             fi
+
+            local xhttp_cfg_port
+            xhttp_cfg_port=$(jq -r '.inbounds[] | select(.tag=="vless-xhttp-in") | .port // empty' /usr/local/etc/xray/config.json 2>/dev/null || echo "")
+            if [[ -n "$xhttp_cfg_port" ]]; then
+                local xh_mode xh_host xh_path xh_sock_badge="" xh_mode_desc=""
+                xh_mode=$(state_get "xhttp_mode" "cdn")
+                xh_host=$(state_get "xhttp_host" "")
+                xh_path=$(state_get "xhttp_path" "/xhttp")
+                if ss -tlnp 2>/dev/null | grep -qE ":${xhttp_cfg_port}[[:space:]].*xray"; then
+                    xh_sock_badge="监听活跃 ✅"
+                else
+                    xh_sock_badge="${YELLOW}未检测到 TCP 监听${NC}"
+                fi
+                if [[ "$xh_mode" == "reality" ]]; then
+                    xh_mode_desc="Reality 直连"
+                else
+                    xh_mode_desc="Cloudflare CDN 急救 | Host: ${CYAN}${xh_host:-未设置}${NC}"
+                fi
+                echo -e "  VLESS-XHTTP 入站  : ${BOLD}${GREEN}已启用${NC} (${BOLD}${xhttp_cfg_port}/tcp${NC} | ${xh_mode_desc} | Path: ${xh_path} | ${xh_sock_badge})"
+            else
+                echo -e "  VLESS-XHTTP 入站  : 未启用 (可运行 ${GREEN}nw xhttp${NC} 一键开启 CDN 保底通道)"
+            fi
         fi
     else
         echo -e "  Xray 服务状态     : ${YELLOW}未安装或未运行${NC}"
@@ -301,6 +323,28 @@ render_client_configs() {
         hy2_en="false"
     fi
 
+    # 读取可选 VLESS-XHTTP 入站配置 (v2.7.5)
+    local xhttp_en xhttp_mode xhttp_port xhttp_host xhttp_path xhttp_uri=""
+    xhttp_en=$(state_get "xhttp_enabled" "false")
+    xhttp_mode=$(state_get "xhttp_mode" "cdn")
+    xhttp_port=$(state_get "xhttp_port" "8443")
+    xhttp_host=$(state_get "xhttp_host" "")
+    xhttp_path=$(state_get "xhttp_path" "/xhttp")
+    [[ "$xhttp_path" != /* ]] && xhttp_path="/${xhttp_path}"
+    if [[ "$xhttp_en" == "true" ]]; then
+        local xh_path_enc xh_tag_enc
+        xh_path_enc=$(url_encode "$xhttp_path")
+        if [[ "$xhttp_mode" == "reality" ]]; then
+            xh_tag_enc=$(url_encode "${node_alias} [XHTTP-Reality]")
+            xhttp_uri="vless://${uuid}@${domain_dir}:${xhttp_port}?encryption=none&security=reality&sni=${sni}&fp=chrome&pbk=${pub_key}&sid=${short_id}${pqc_uri_param}&type=xhttp&path=${xh_path_enc}&mode=stream-one#${xh_tag_enc}"
+        elif [[ -n "$xhttp_host" ]]; then
+            xh_tag_enc=$(url_encode "${node_alias} [XHTTP-CDN]")
+            xhttp_uri="vless://${uuid}@${xhttp_host}:${xhttp_port}?encryption=none&security=tls&sni=${xhttp_host}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&host=${xhttp_host}&path=${xh_path_enc}&mode=packet-up#${xh_tag_enc}"
+        else
+            xhttp_en="false"
+        fi
+    fi
+
     echo ""
     echo "=========================================================================="
     echo -e "         ${BOLD}${GREEN}${header_title}${NC}"
@@ -325,8 +369,15 @@ render_client_configs() {
     if [[ "$hy2_en" == "true" ]]; then
         echo -e "  Hysteria2 扩展入站: ${BOLD}${GREEN}${hy2_port}/udp${NC} (SNI: ${CYAN}${hy2_sni}${NC}${hy2_hop:+ | 端口跳跃: ${hy2_hop}}${hy2_obfs:+ | Salamander 混淆} | 真 CA 严格校验证书)"
     fi
+    if [[ "$xhttp_en" == "true" ]]; then
+        if [[ "$xhttp_mode" == "reality" ]]; then
+            echo -e "  VLESS-XHTTP 入站  : ${BOLD}${GREEN}${xhttp_port}/tcp${NC} (Reality 直连备用 | Path: ${xhttp_path})"
+        else
+            echo -e "  VLESS-XHTTP 入站  : ${BOLD}${GREEN}${xhttp_port}/tcp${NC} (Cloudflare CDN 急救 | Host: ${CYAN}${xhttp_host}${NC} | Path: ${xhttp_path} | Full strict)"
+        fi
+    fi
     if [[ "$show_ssh_meta" == "true" ]]; then
-        echo -e "  全局快捷启动命令  : ${BOLD}${GREEN}nw${NC} / ${BOLD}${GREEN}nodewiz${NC} (status / link / cert / hy2 / domain / test / log / ban / patch / upgrade / update)"
+        echo -e "  全局快捷启动命令  : ${BOLD}${GREEN}nw${NC} / ${BOLD}${GREEN}nodewiz${NC} (status / link / cert / hy2 / xhttp / domain / test / log / ban / patch / upgrade / update)"
         echo -e "  核心安全防线      : ${BOLD}UFW 白名单 / Fail2ban / Geolocation黑洞 / WARP兜底 / BBR / MPTCP封堵${NC}"
     fi
     echo "=========================================================================="
@@ -418,6 +469,54 @@ EOF
         echo "    skip-cert-verify: false"
     fi
 
+    if [[ "$xhttp_en" == "true" ]]; then
+        if [[ "$xhttp_mode" == "reality" ]]; then
+            cat <<EOF
+
+  # ================= 模式 4: VLESS + XHTTP (Reality 直连备用) =================
+  - name: "${node_alias} [XHTTP-Reality]"
+    type: vless
+    server: ${domain_dir}
+    port: ${xhttp_port}
+    uuid: ${uuid}
+    network: xhttp
+    tls: true
+    udp: true
+    servername: ${sni}
+    reality-opts:
+      public-key: ${pub_key}
+      short-id: ${short_id}${pqc_yaml_line}
+    client-fingerprint: chrome
+    xhttp-opts:
+      path: "${xhttp_path}"
+      mode: stream-one
+EOF
+        else
+            cat <<EOF
+
+  # ================= 模式 4: VLESS + XHTTP (Cloudflare CDN 急救保底) =================
+  - name: "${node_alias} [XHTTP-CDN]"
+    type: vless
+    server: ${xhttp_host}
+    port: ${xhttp_port}
+    uuid: ${uuid}
+    network: xhttp
+    tls: true
+    udp: true
+    alpn:
+      - h2
+      - http/1.1
+    servername: ${xhttp_host}
+    skip-cert-verify: false
+    client-fingerprint: chrome
+    xhttp-opts:
+      path: "${xhttp_path}"
+      host: "${xhttp_host}"
+      mode: packet-up
+EOF
+        fi
+    fi
+
     echo -e "\n${BOLD}${BLUE}【2. Sub-Store / Shadowrocket / 通用一键导入链接】${NC}"
     echo -e "* 直连模式 (VLESS-Reality)："
     echo -e "${CYAN}${dir_uri}${NC}"
@@ -427,6 +526,14 @@ EOF
         echo -e "* Hysteria2 高速直连模式 (UDP/QUIC)："
         echo -e "${CYAN}${hy2_uri}${NC}"
     fi
+    if [[ "$xhttp_en" == "true" && -n "$xhttp_uri" ]]; then
+        if [[ "$xhttp_mode" == "reality" ]]; then
+            echo -e "* VLESS-XHTTP 备用直连模式 (Reality)："
+        else
+            echo -e "* VLESS-XHTTP 急救保底模式 (Cloudflare CDN)："
+        fi
+        echo -e "${CYAN}${xhttp_uri}${NC}"
+    fi
 
     if [[ "$show_qr" == "true" ]]; then
         if command -v qrencode >/dev/null 2>&1; then
@@ -435,6 +542,10 @@ EOF
             if [[ "$hy2_en" == "true" && -n "$hy2_uri" ]]; then
                 echo -e "\n${BOLD}${BLUE}【4. 手机客户端扫码导入二维码 (Hysteria2 高速模式)】${NC}"
                 qrencode -t ANSIUTF8 -m 2 "$hy2_uri" 2>/dev/null || true
+            fi
+            if [[ "$xhttp_en" == "true" && -n "$xhttp_uri" ]]; then
+                echo -e "\n${BOLD}${BLUE}【5. 手机客户端扫码导入二维码 (VLESS-XHTTP 模式)】${NC}"
+                qrencode -t ANSIUTF8 -m 2 "$xhttp_uri" 2>/dev/null || true
             fi
         else
             msg_warn "未安装 qrencode，无法生成终端二维码 (可执行 apt install -y qrencode)。"
@@ -508,6 +619,26 @@ view_client_configs() {
                     hy2_qr_uri="hysteria2://${hy2_pass_enc}@${hy2_sni}:${hy2_port}/?${hy2_qs}#${hy2_tag_enc}"
                     echo -e "\n${BOLD}${BLUE}【手机客户端扫码导入二维码 (Hysteria2 高速模式)】${NC}"
                     qrencode -t ANSIUTF8 -m 2 "$hy2_qr_uri" 2>/dev/null || true
+                fi
+
+                local xh_en xh_mode xh_port xh_host xh_path xh_path_enc xh_qr_uri=""
+                xh_en=$(state_get "xhttp_enabled" "false")
+                if [[ "$xh_en" == "true" ]]; then
+                    xh_mode=$(state_get "xhttp_mode" "cdn")
+                    xh_port=$(state_get "xhttp_port" "8443")
+                    xh_host=$(state_get "xhttp_host" "")
+                    xh_path=$(state_get "xhttp_path" "/xhttp")
+                    [[ "$xh_path" != /* ]] && xh_path="/${xh_path}"
+                    xh_path_enc=$(url_encode "$xh_path")
+                    if [[ "$xh_mode" == "reality" ]]; then
+                        xh_qr_uri="vless://${uuid}@${domain_dir}:${xh_port}?encryption=none&security=reality&sni=${sni}&fp=chrome&pbk=${pub_key}&sid=${short_id}${pqc_p}&type=xhttp&path=${xh_path_enc}&mode=stream-one#$(url_encode "${node_alias} [XHTTP-Reality]")"
+                    elif [[ -n "$xh_host" ]]; then
+                        xh_qr_uri="vless://${uuid}@${xh_host}:${xh_port}?encryption=none&security=tls&sni=${xh_host}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&host=${xh_host}&path=${xh_path_enc}&mode=packet-up#$(url_encode "${node_alias} [XHTTP-CDN]")"
+                    fi
+                    if [[ -n "$xh_qr_uri" ]]; then
+                        echo -e "\n${BOLD}${BLUE}【手机客户端扫码导入二维码 (VLESS-XHTTP 模式)】${NC}"
+                        qrencode -t ANSIUTF8 -m 2 "$xh_qr_uri" 2>/dev/null || true
+                    fi
                 fi
                 read -rp "按回车键返回主菜单..." _
             fi

@@ -41,7 +41,7 @@
 
 ---
 
-## ✅ v2.7.0 — 方案 A 第一期：双模式 ACME 真证书 + Xray 原生 Hysteria2（当前）
+## ✅ v2.7.0 — 方案 A 第一期：双模式 ACME 真证书 + Xray 原生 Hysteria2（已合并 PR #3）
 
 - [x] **双模式 ACME 真证书管理模块 (`src/55-cert.sh` / `nw cert`)**
   - [x] 模式 1（首选推荐）：ACME 真证书 — Cloudflare API DNS-01（Token 掩码输入并 `0600` 持久化、支持多域名 SAN / 泛域名一证通吃、零 80 端口暴露、60 天静默续签重载 Xray）
@@ -56,12 +56,13 @@
 
 ---
 
-## 🎯 v2.7.5 — 方案 A 第二期：VLESS + XHTTP（CDN 急救保底通道）（下一阶段）
+## ✅ v2.7.5 — 方案 A 第二期：VLESS + XHTTP（CDN 急救保底通道）（当前）
 
-- [ ] **VLESS + XHTTP（SplitHTTP）入站 (`nw xhttp` / 挂载至主菜单 `[9]`)**
-  - [ ] 模式 1：绑定独立小黄云子域名（如 `xxx-cdn.domain.com`）过 Cloudflare CDN 回源（默认 `8443/tcp` + TLS 真证书，复用 `nw cert` SAN/泛域名证书，IP 被封时秒切保底）
-  - [ ] 模式 2：VLESS + XHTTP + Reality 直连模式（可选）
-  - [ ] 自动生成对应 Clash Meta (Mihomo) YAML、分享链接与体检项
+- [x] **VLESS + XHTTP（SplitHTTP）双模式入站 (`nw xhttp` / 挂载至主菜单 `[9]`)**
+  - [x] 模式 1（推荐）：绑定独立小黄云子域名（如 `xxx-cdn.domain.com`）过 Cloudflare CDN 回源（默认 `8443/tcp` + ACME 真证书，支持 `2053/2083/2087/2096/8443` 原生 CF HTTPS 端口免 Origin Rules，严格 `Full (strict)`）
+  - [x] 模式 2（可选）：VLESS + XHTTP + Reality 直连备用模式（免域名、免证书、复用现有 Reality 密钥对）
+  - [x] 智能证书 SAN / 泛域名覆盖检测 (`cert_covers_domain`)：若已有 Hysteria2 证书未覆盖 CDN 子域名，自动引导 Cloudflare DNS-01 合并签入实现一证通吃，不中断现有 Hysteria2
+  - [x] 自动生成 Clash Meta (Mihomo) `network: xhttp` + `xhttp-opts` YAML、`vless://` 分享链接与二维码，并接入 `nw status` 与 `nw test` 监听及 SAN 覆盖核验
 
 ---
 
