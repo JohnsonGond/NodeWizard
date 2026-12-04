@@ -339,6 +339,72 @@ manage_fail2ban_bans() {
     done
 }
 
+# 实测 VLESS-XHTTP (Cloudflare CDN) 端到端回源状态 (识别 400 贯通 / 302 Zero Trust 拦截 / 526 证书异常等)
+probe_xhttp_cdn_endpoint() {
+    local host="$1"
+    local port="${2:-8443}"
+    local path="${3:-/xhttp}"
+
+    [[ -n "$host" ]] || return 1
+    command -v curl >/dev/null 2>&1 || return 1
+
+    [[ "$path" != /* ]] && path="/${path}"
+    local probe_path="${path%/}/"
+    local url="https://${host}:${port}${probe_path}"
+
+    local hdr=""
+    hdr=$(curl -sS4I --max-time 6 "$url" 2>/dev/null | tr -d '\r' || true)
+
+    local status_code="" location="" cf_ray="" cf_mitigated=""
+    status_code=$(printf '%s\n' "$hdr" | awk 'toupper($1) ~ /^HTTP\// { print $2; exit }')
+    location=$(printf '%s\n' "$hdr" | awk 'BEGIN{IGNORECASE=1} /^location:/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }')
+    cf_ray=$(printf '%s\n' "$hdr" | awk 'BEGIN{IGNORECASE=1} /^cf-ray:/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }')
+    cf_mitigated=$(printf '%s\n' "$hdr" | awk 'BEGIN{IGNORECASE=1} /^cf-mitigated:/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }')
+
+    case "$status_code" in
+        400)
+            if [[ -n "$cf_ray" ]]; then
+                msg_ok "XHTTP-CDN 回源实测贯通 ✅ (${url} -> HTTP 400 | 已过 Cloudflare CDN)"
+            else
+                msg_ok "XHTTP 入口实测可达 ✅ (${url} -> HTTP 400 | 提示: 未检测到 CF-Ray，当前可能为灰云直连)"
+            fi
+            return 0
+            ;;
+        301|302|303|307|308)
+            if [[ "${location,,}" == *"cloudflareaccess.com"* ]]; then
+                msg_warn "XHTTP-CDN 被 Cloudflare Zero Trust Access 拦截 (HTTP ${status_code} -> ${location})！请为 ${host} 添加 Access Bypass (Everyone)。"
+            else
+                msg_warn "XHTTP-CDN 返回重定向 (HTTP ${status_code}${location:+ -> ${location}})！Mihomo 不跟随重定向，请检查 Cloudflare Redirect/Page Rules 或 Workers 路由。"
+            fi
+            return 1
+            ;;
+        526)
+            msg_warn "XHTTP-CDN 返回 Cloudflare 526 (源站证书校验失败)！请确认证书 SAN 覆盖 ${host} 且 Cloudflare SSL/TLS 为 Full (strict)。"
+            return 1
+            ;;
+        521|522|525)
+            msg_warn "XHTTP-CDN 返回 Cloudflare ${status_code} (无法连通源站 ${port}/tcp 或 TLS 握手失败)，请检查云安全组与 UFW 是否放行 ${port}/tcp。"
+            return 1
+            ;;
+        403)
+            msg_warn "XHTTP-CDN 返回 HTTP 403${cf_mitigated:+ (cf-mitigated: ${cf_mitigated})}，可能被 Cloudflare WAF / Bot Fight Mode 拦截，请为 ${host} 放行规则。"
+            return 1
+            ;;
+        404)
+            msg_warn "XHTTP-CDN 返回 HTTP 404 (${url})，请核对 XHTTP Path、监听端口 (${port}) 与 Cloudflare 路由是否一致。"
+            return 1
+            ;;
+        ""|000)
+            msg_warn "XHTTP-CDN 探测超时或 TLS 握手失败 (${url})，请检查 DNS 解析、云安全组 ${port}/tcp 及证书状态。"
+            return 1
+            ;;
+        *)
+            msg_warn "XHTTP-CDN 探测返回异常状态码 HTTP ${status_code} (${url})，正常穿透 Xray 应返回 400。"
+            return 1
+            ;;
+    esac
+}
+
 run_node_diagnostics() {
     local call_mode="${1:-menu}"
     print_banner
@@ -417,13 +483,15 @@ run_node_diagnostics() {
             fi
         fi
 
-        # VLESS-XHTTP 入站监听与 CDN 证书域名覆盖核验
+        # VLESS-XHTTP 入站监听、CDN 证书域名覆盖与 Cloudflare 端到端回源探测
         local diag_xh_port
         diag_xh_port=$(jq -r '.inbounds[] | select(.tag=="vless-xhttp-in") | .port // empty' /usr/local/etc/xray/config.json 2>/dev/null || echo "")
         if [[ -n "$diag_xh_port" ]]; then
-            local diag_xh_mode diag_xh_host
+            local diag_xh_mode diag_xh_host diag_xh_path
             diag_xh_mode=$(state_get "xhttp_mode" "cdn")
             diag_xh_host=$(state_get "xhttp_host" "")
+            diag_xh_path=$(jq -r '.inbounds[] | select(.tag=="vless-xhttp-in") | .streamSettings.xhttpSettings.path // empty' /usr/local/etc/xray/config.json 2>/dev/null || true)
+            [[ -z "$diag_xh_path" ]] && diag_xh_path=$(state_get "xhttp_path" "/xhttp")
             if ss -tlnp 2>/dev/null | grep -qE ":${diag_xh_port}[[:space:]].*xray"; then
                 msg_ok "Xray VLESS-XHTTP 正在监听 ${diag_xh_port}/tcp (模式: ${diag_xh_mode}${diag_xh_host:+ | Host: ${diag_xh_host}})"
             else
@@ -435,6 +503,7 @@ run_node_diagnostics() {
                 else
                     msg_warn "当前 TLS 证书未覆盖 XHTTP-CDN 域名 (${diag_xh_host})，Cloudflare Full (strict) 回源将报 526！请运行 nw cert 合并签发。"
                 fi
+                probe_xhttp_cdn_endpoint "$diag_xh_host" "$diag_xh_port" "$diag_xh_path" || true
             fi
         fi
 

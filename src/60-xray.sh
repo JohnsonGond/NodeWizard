@@ -1599,7 +1599,14 @@ configure_xhttp_interactive() {
         # 自动检查现有真证书 SAN / 泛域名是否覆盖该 CDN 域名；若未覆盖则引导 DNS-01 一证通吃合并签发
         if ! setup_tls_certificate "false" "$new_host"; then
             msg_err "未获得覆盖 ${new_host} 的有效 TLS 真证书，已中止启用 VLESS-XHTTP (CDN 模式)。"
-            read -rp "按回车键继续..." _
+            [[ "$call_mode" != "deploy" ]] && read -rp "按回车键继续..." _
+            return 1
+        fi
+        if ! cert_covers_domain "$new_host"; then
+            local cur_sans_chk
+            cur_sans_chk=$(get_cert_san_list)
+            msg_err "当前已部署证书 SAN (${cur_sans_chk:-未知}) 仍未覆盖 ${new_host}，Cloudflare Full (strict) 回源将报 526！已中止启用，请运行 nw cert 重新合并签发。"
+            [[ "$call_mode" != "deploy" ]] && read -rp "按回车键继续..." _
             return 1
         fi
     fi
@@ -1653,9 +1660,11 @@ configure_xhttp_interactive() {
     echo -e "${YELLOW}⚠️ 上线核验提醒：${NC}"
     echo -e "   1. 请在云服务商安全组放行 ${BOLD}${GREEN}${new_port}/tcp${NC}。"
     if [[ "$new_mode" == "cdn" ]]; then
+        local probe_path="${new_path%/}/"
         echo -e "   2. Cloudflare DNS: 为 ${BOLD}${CYAN}${new_host}${NC} 添加 A 记录指向 ${SERVER_IP} 并开启 ${BOLD}${YELLOW}小黄云 (Proxied)${NC}。"
         echo -e "   3. Cloudflare SSL/TLS: 加密模式保持 ${BOLD}${GREEN}Full (strict)${NC} (完全严格)，切勿使用 Flexible。"
-        echo -e "   4. 提示: 客户端默认直连 ${new_host}:${new_port} (Cloudflare 原生支持 8443)，无需额外配置 Origin Rules。"
+        echo -e "   4. Cloudflare Zero Trust: 若根域名配置了 Access 泛域名保护 (*.主域名)，请务必为 ${BOLD}${CYAN}${new_host}${NC} 添加 ${BOLD}${YELLOW}Bypass (Everyone)${NC}，否则代理请求会被 302 重定向拦截。"
+        echo -e "   5. 回源验收命令: 本地执行 ${BOLD}${GREEN}curl -sI \"https://${new_host}:${new_port}${probe_path}\"${NC}，返回 ${BOLD}400${NC} 即表示 Cloudflare -> Xray 全链路贯通 (客户端直连 ${new_host}:${new_port}，免 Origin Rules)。"
     fi
     if [[ "$call_mode" == "menu" ]]; then
         read -rp "按回车键查看最新客户端配置，或输入 n 返回: " show_lnk
