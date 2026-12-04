@@ -381,4 +381,55 @@ grep -q '^LOG_FILE=' "$ACME_ACCOUNT_CONF"
 [[ "$(stat -c '%a' "$ACME_ACCOUNT_CONF")" == "600" ]]
 echo "PASS: is_valid_acme_email & ensure_acme_valid_account_email (auto-repairs invalid hostname email)"
 
+# 17. probe_xhttp_cdn_endpoint classification (400 CF/direct, 302 Zero Trust Access, 302 redirect, 526, 403, 404, timeout)
+curl() {
+    printf 'HTTP/2 400 \r\ncf-ray: 8abc123-LAX\r\naccess-control-allow-origin: *\r\n\r\n'
+}
+out_p400_cf=$(probe_xhttp_cdn_endpoint "us1-cdn.example.com" "8443" "/secret")
+echo "$out_p400_cf" | grep -q "HTTP 400"
+echo "$out_p400_cf" | grep -q "已过 Cloudflare CDN"
+
+curl() {
+    printf 'HTTP/2 400 \r\naccess-control-allow-origin: *\r\n\r\n'
+}
+out_p400_dir=$(probe_xhttp_cdn_endpoint "us1-cdn.example.com" "8443" "secret/")
+echo "$out_p400_dir" | grep -q "https://us1-cdn.example.com:8443/secret/"
+echo "$out_p400_dir" | grep -q "灰云直连"
+
+curl() {
+    printf 'HTTP/2 302 \r\nlocation: https://myteam.cloudflareaccess.com/cdn-cgi/access/login/us1-cdn.example.com\r\ncf-ray: 8abc124-LAX\r\n\r\n'
+}
+rc=0; out_p302_zt=$(probe_xhttp_cdn_endpoint "us1-cdn.example.com" "8443" "/secret") || rc=$?
+[[ "$rc" -ne 0 ]]
+echo "$out_p302_zt" | grep -q "Cloudflare Zero Trust Access"
+echo "$out_p302_zt" | grep -q "Bypass"
+
+curl() {
+    printf 'HTTP/2 301 \r\nlocation: https://us1-cdn.example.com/secret/\r\n\r\n'
+}
+rc=0; out_p301=$(probe_xhttp_cdn_endpoint "us1-cdn.example.com" "8443" "/secret") || rc=$?
+[[ "$rc" -ne 0 ]]
+echo "$out_p301" | grep -q "重定向"
+
+curl() {
+    printf 'HTTP/2 526 \r\ncf-ray: 8abc125-LAX\r\n\r\n'
+}
+rc=0; out_p526=$(probe_xhttp_cdn_endpoint "us1-cdn.example.com" "8443" "/secret") || rc=$?
+[[ "$rc" -ne 0 ]]
+echo "$out_p526" | grep -q "Cloudflare 526"
+
+curl() {
+    printf 'HTTP/2 403 \r\ncf-mitigated: challenge\r\n\r\n'
+}
+rc=0; out_p403=$(probe_xhttp_cdn_endpoint "us1-cdn.example.com" "8443" "/secret") || rc=$?
+[[ "$rc" -ne 0 ]]
+echo "$out_p403" | grep -q "HTTP 403"
+
+curl() { return 28; }
+rc=0; out_ptmo=$(probe_xhttp_cdn_endpoint "us1-cdn.example.com" "8443" "/secret") || rc=$?
+[[ "$rc" -ne 0 ]]
+echo "$out_ptmo" | grep -q "探测超时"
+unset -f curl
+echo "PASS: probe_xhttp_cdn_endpoint (400 CF/direct, 302 Zero Trust Access, 301 redirect, 526, 403, timeout)"
+
 echo "ALL NODEWIZARD TESTS PASSED!"
